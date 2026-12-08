@@ -301,6 +301,25 @@ export async function pullCloudBackup({run, tx, all, one, dataDir, liveCount}) {
       release = await get.json();
     } catch (e) {
       lastErr = e.message || String(e);
+      // API refused (rate limit / bad token): a PUBLIC release file can still be
+      // downloaded directly from github.com, which has no API rate limit.
+      try {
+        const direct = await fetch(`https://github.com/${r}/releases/download/${encodeURIComponent(tag())}/savdo-full-backup.json`, {
+          headers: {'User-Agent': 'Savdo-Cloud-Backup'}, redirect: 'follow'
+        });
+        if (direct.ok) {
+          const text = await direct.text();
+          const payload = JSON.parse(text);
+          try { mkdirSync(dataDir, {recursive: true}); writeJsonAtomic(localPath, text); } catch {}
+          sawAsset = true;
+          if (restoreFullDb(payload, opts)) {
+            const source = 'github-direct:' + r;
+            cloudState.lastPullResult = 'ok ' + source;
+            cloudState.lastPullError = null;
+            return {ok: true, source};
+          }
+        }
+      } catch {}
       continue;
     }
     for (const asset of backupAssets(release)) {
