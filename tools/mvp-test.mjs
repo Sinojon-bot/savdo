@@ -278,7 +278,7 @@ async function main() {
       await api('shift/open', {open_cash: 0, cashier_id: staffId, pin: '0000'});
       throw Error('accepted wrong pin');
     } catch (e) {
-      if (/PIN|пин|pin/i.test(e.message)) return e.message;
+      if (/PIN|пин|pin|код|code/i.test(e.message)) return e.message;
       throw e;
     }
   });

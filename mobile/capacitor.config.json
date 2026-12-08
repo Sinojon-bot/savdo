@@ -1,0 +1,12 @@
+{
+  "appId": "app.savdo.pos",
+  "appName": "Savdo",
+  "webDir": "www",
+  "android": {
+    "allowMixedContent": false
+  },
+  "server": {
+    "androidScheme": "https",
+    "cleartext": true
+  }
+}

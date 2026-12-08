@@ -2,124 +2,271 @@
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,maximum-scale=1">
 <title>Savdo — Скачать</title>
 <meta name="theme-color" content="#1a3c34">
-<meta name="description" content="Скачать Savdo для Android и iPhone. Как приложение.">
+<meta name="description" content="Скачать Savdo — касса и склад. Как приложение.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Savdo">
 <link rel="manifest" href="/manifest.webmanifest">
 <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png">
-<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@600;700;800&family=Sora:wght@700&display=swap" rel="stylesheet" media="print" onload="this.media='all'">
+<link href="https://fonts.googleapis.com/css2?family=Manrope:wght@600;700;800&family=Sora:wght@700;800&display=swap" rel="stylesheet">
 <style>
-:root{--forest:#1a3c34;--ink:#0f172a;--muted:#64748b;--bg:#eef1f4;--paper:#fff;--line:#e2e8f0;--gold:#e2b13c}
-*{box-sizing:border-box}
-body{margin:0;min-height:100dvh;font:16px/1.45 Manrope,system-ui,-apple-system,sans-serif;color:var(--ink);background:linear-gradient(180deg,#f4f7f6,var(--bg));padding:24px 16px 48px}
-.wrap{max-width:440px;margin:0 auto}
-.hero{text-align:center;margin-bottom:22px}
-.logo{width:88px;height:88px;margin:0 auto 14px;border-radius:22px;display:grid;place-items:center;font:700 36px Sora,sans-serif;color:#2a2208;background:linear-gradient(145deg,#f0c35a,#d9a62e);box-shadow:0 14px 34px rgba(226,177,60,.35)}
-h1{margin:0;font:700 32px/1 Sora,sans-serif;letter-spacing:-.03em}
-.sub{margin:10px 0 0;color:var(--muted);font-size:14px}
-.store{background:var(--paper);border:1px solid var(--line);border-radius:24px;padding:20px;margin:12px 0;box-shadow:0 12px 32px rgba(15,23,42,.06)}
-.row{display:flex;gap:14px;align-items:center;margin-bottom:14px}
-.icon{width:64px;height:64px;border-radius:16px;background:linear-gradient(145deg,#14352e,#1a3c34);color:#f0c35a;display:grid;place-items:center;font:700 22px Sora,sans-serif;flex:0 0 auto}
-.meta b{display:block;font-size:18px;font-family:Sora,sans-serif}
-.meta span{color:var(--muted);font-size:13px}
-.btn{display:block;width:100%;border:0;border-radius:14px;padding:15px 16px;font:800 16px Manrope,sans-serif;cursor:pointer;text-decoration:none;text-align:center}
-.btn.g{background:#01875f;color:#fff}
-.btn.a{background:#000;color:#fff}
-.btn.o{background:#fff;border:1px solid var(--line);color:var(--ink);margin-top:10px}
-.ok{display:none;margin-top:10px;padding:12px;border-radius:12px;background:#e7f5ef;color:#1f8a66;font-size:13px;font-weight:700}
-.lang{display:flex;gap:8px;margin-bottom:16px}
-.lang button{flex:1;border:1px solid var(--line);background:#fff;border-radius:12px;padding:10px;font-weight:700;cursor:pointer}
-.lang button.on{background:var(--forest);color:#fff;border-color:var(--forest)}
-.hint{margin-top:18px;font-size:12px;color:var(--muted);text-align:center;line-height:1.5}
+:root{
+  --forest:#1a3c34;--forest-2:#244a41;--gold:#f0c35a;--gold-2:#e2b13c;
+  --ink:#0f172a;--muted:#64748b;--bg:#0d1f1b;--paper:#fff;--line:#e8efeC;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;min-height:100%;min-height:100dvh}
+body{
+  font:16px/1.4 Manrope,system-ui,-apple-system,sans-serif;color:var(--ink);
+  background:
+    radial-gradient(120% 80% at 50% -10%,#2d564b 0%,transparent 55%),
+    linear-gradient(165deg,#122c27 0%,var(--bg) 45%,#0a1613 100%);
+  padding:max(16px,env(safe-area-inset-top)) 16px max(28px,env(safe-area-inset-bottom));
+}
+.wrap{width:100%;max-width:420px;margin:0 auto}
+.lang{display:flex;gap:8px;margin-bottom:18px}
+.lang button{
+  flex:1;border:1px solid rgba(255,255,255,.14);background:rgba(255,255,255,.06);
+  color:#dceae4;border-radius:12px;padding:10px;font:700 12px Manrope,sans-serif;cursor:pointer
+}
+.lang button.on{background:var(--gold);color:#2a2208;border-color:transparent}
+
+.card{
+  background:var(--paper);border-radius:28px;overflow:hidden;
+  box-shadow:0 24px 60px rgba(0,0,0,.35);
+}
+.banner{
+  background:linear-gradient(145deg,var(--forest),var(--forest-2));
+  padding:28px 22px 22px;color:#fff;text-align:center;
+}
+.app-ico{
+  width:96px;height:96px;margin:0 auto 14px;border-radius:24px;
+  background:linear-gradient(145deg,var(--gold),var(--gold-2));
+  color:#2a2208;display:grid;place-items:center;
+  font:800 40px/1 Sora,sans-serif;
+  box-shadow:0 16px 36px rgba(226,177,60,.4);
+}
+.banner h1{margin:0;font:800 34px/1 Sora,sans-serif;letter-spacing:-.03em}
+.banner .tag{margin:8px 0 0;color:#c5d8d1;font-size:14px;font-weight:600}
+.stars{margin-top:12px;color:var(--gold);font-size:14px;font-weight:800;letter-spacing:.04em}
+.stars span{color:#9bb5ac;font-weight:600;margin-left:6px}
+
+.body{padding:20px 18px 22px}
+.meta-row{
+  display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;
+  margin-bottom:18px;text-align:center;
+}
+.meta-row div{padding:10px 6px;border-radius:14px;background:#f3f7f5}
+.meta-row b{display:block;font:800 13px Sora,sans-serif;color:var(--forest)}
+.meta-row span{font-size:11px;color:var(--muted);font-weight:600}
+
+.btn{
+  display:block;width:100%;border:0;border-radius:16px;padding:16px 18px;
+  font:800 17px Manrope,sans-serif;cursor:pointer;text-align:center;text-decoration:none;
+}
+.btn.dl{
+  background:linear-gradient(135deg,#01875f,#016b4c);color:#fff;
+  box-shadow:0 12px 28px rgba(1,135,95,.35);
+}
+.btn.dl:active{transform:scale(.98)}
+.btn.open{
+  background:linear-gradient(135deg,var(--gold),var(--gold-2));color:#2a2208;
+  box-shadow:0 12px 28px rgba(226,177,60,.35);margin-top:10px;
+}
+.btn.ghost{
+  margin-top:10px;background:#fff;border:1px solid var(--line);color:var(--forest);font-size:14px
+}
+.note{margin:14px 0 0;text-align:center;font-size:12px;color:var(--muted);line-height:1.45;font-weight:600}
+.sheet{
+  display:none;position:fixed;inset:0;z-index:40;background:rgba(8,16,14,.55);
+  align-items:flex-end;justify-content:center;padding:16px;
+}
+.sheet.on{display:flex}
+.sheet .box{
+  width:min(420px,100%);background:#fff;border-radius:24px;padding:22px 18px 18px;
+  animation:up .28s ease;
+}
+@keyframes up{from{opacity:0;transform:translateY(18px)}to{opacity:1;transform:none}}
+.sheet h2{margin:0 0 8px;font:800 20px Sora,sans-serif;color:var(--forest)}
+.sheet p{margin:0 0 14px;color:var(--muted);font-size:14px;line-height:1.45}
+.sheet ol{margin:0 0 16px;padding-left:18px;color:var(--ink);font-size:14px;font-weight:700;line-height:1.55}
+.sheet .btn.dl{margin-top:0}
+@media(display-mode:standalone){
+  body{background:var(--forest)}
+}
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="lang" id="langs"></div>
-  <div class="hero">
-    <div class="logo">S</div>
-    <h1>Savdo</h1>
-    <p class="sub" id="tag"></p>
-  </div>
-
-  <div class="store">
-    <div class="row">
-      <div class="icon">A</div>
-      <div class="meta"><b id="aTitle"></b><span id="aSub"></span></div>
+  <div class="card">
+    <div class="banner">
+      <div class="app-ico">S</div>
+      <h1>Savdo</h1>
+      <p class="tag" id="tag"></p>
+      <div class="stars">★★★★★ <span id="storeLabel"></span></div>
     </div>
-    <button class="btn g" type="button" id="aBtn"></button>
-    <div class="ok" id="aOk"></div>
-  </div>
-
-  <div class="store">
-    <div class="row">
-      <div class="icon"></div>
-      <div class="meta"><b id="iTitle"></b><span id="iSub"></span></div>
+    <div class="body">
+      <div class="meta-row">
+        <div><b id="m1v"></b><span id="m1k"></span></div>
+        <div><b id="m2v"></b><span id="m2k"></span></div>
+        <div><b id="m3v"></b><span id="m3k"></span></div>
+      </div>
+      <button class="btn dl" type="button" id="dlBtn"></button>
+      <a class="btn open" href="/" id="openBtn" hidden></a>
+      <a class="btn ghost" id="apkBtn" href="/Savdo.apk" download="Savdo.apk" hidden></a>
+      <button class="btn ghost" type="button" id="openWeb" hidden></button>
+      <p class="note" id="note"></p>
     </div>
-    <button class="btn a" type="button" id="iBtn"></button>
-    <div class="ok" id="iOk"></div>
   </div>
-
-  <a class="btn o" href="/" id="openBtn"></a>
-  <p class="hint" id="hint"></p>
 </div>
+
+<div class="sheet" id="iosSheet" aria-hidden="true">
+  <div class="box">
+    <h2 id="iosTitle"></h2>
+    <p id="iosSub"></p>
+    <ol id="iosSteps"></ol>
+    <button class="btn dl" type="button" id="iosClose"></button>
+  </div>
+</div>
+
 <script>
 const T={
 tg:{
-  tag:'Барномаи касса — скачать ва кор кунед',
-  aTitle:'Android', aSub:'Скачать · насб ба экран', aBtn:'Скачать',
-  aOk:'Chrome → «Установить» / «Насб». Баъд аз иконка кушоед.',
-  iTitle:'iPhone', iSub:'Скачать · ба экрани асосӣ', iBtn:'Скачать',
-  iOk:'Safari → Куниш → «Ба экрани асосӣ». Баъд аз иконка кушоед.',
+  tag:'Касса · анбор · як база',
+  store:'барнома',
+  m1v:'Бепул', m1k:'нарх', m2v:'Android / iPhone', m2k:'дастгоҳ', m3v:'Офлайн', m3k:'кор',
+  dl:'Скачать',
+  apk:'⬇ APK барои Android (файл)',
   open:'Кушодани барнома',
-  hint:'Бе Wi‑Fi-и махсус: суроғаи интернет (домен)-ро кушоед → Скачать → тамом. Як база барои ҳама.'
+  web:'Кушодан дар браузер',
+  note:'Мисли Google Play: Скачать → иконка дар экран → кушоед. Бе суроғабарак.',
+  done:'Насб шуд — аз иконка кушоед',
+  installed:'Аллакай насб аст',
+  iosTitle:'Насб ба экран',
+  iosSub:'Як клик — барнома мисли App Store.',
+  iosSteps:['Поён «Куниш» / Share-ро пахш кунед','«Ба экрани асосӣ» / Add to Home Screen','Илова → аз иконка кушоед'],
+  iosOk:'Фаҳмидам'
 },
 ru:{
-  tag:'Касса — скачайте и пользуйтесь',
-  aTitle:'Android', aSub:'Скачать · установить на экран', aBtn:'Скачать',
-  aOk:'Chrome → «Установить приложение». Потом открывайте с иконки.',
-  iTitle:'iPhone', iSub:'Скачать · на экран Домой', iBtn:'Скачать',
-  iOk:'Safari → Поделиться → «На экран Домой». Потом с иконки.',
+  tag:'Касса · склад · одна база',
+  store:'приложение',
+  m1v:'Бесплатно', m1k:'цена', m2v:'Android / iPhone', m2k:'устройства', m3v:'Офлайн', m3k:'работа',
+  dl:'Скачать',
+  apk:'⬇ APK для Android (файл)',
   open:'Открыть приложение',
-  hint:'Без общего Wi‑Fi: откройте сайт в интернете (домен) → Скачать → готово. Одна база для всех.'
+  web:'Открыть в браузере',
+  note:'Как в Google Play: Скачать → иконка на экране → открывайте. Без адресной строки.',
+  done:'Установлено — откройте с иконки',
+  installed:'Уже установлено',
+  iosTitle:'Установить на экран',
+  iosSub:'Как приложение — без Safari.',
+  iosSteps:['Нажмите «Поделиться» внизу','«На экран „Домой“»','Добавить → откройте с иконки'],
+  iosOk:'Понятно'
 },
 en:{
-  tag:'Shop app — download and go',
-  aTitle:'Android', aSub:'Download · install to home screen', aBtn:'Download',
-  aOk:'Chrome → Install app. Then open from the icon.',
-  iTitle:'iPhone', iSub:'Download · Add to Home Screen', iBtn:'Download',
-  iOk:'Safari → Share → Add to Home Screen. Then open from the icon.',
-  open:'Open the app',
-  hint:'No special Wi‑Fi: open the internet site (domain) → Download → done. One database for everyone.'
+  tag:'POS · stock · one database',
+  store:'app',
+  m1v:'Free', m1k:'price', m2v:'Android / iPhone', m2k:'devices', m3v:'Offline', m3k:'ready',
+  dl:'Download',
+  apk:'⬇ Android APK (file)',
+  open:'Open app',
+  web:'Open in browser',
+  note:'Like Google Play: Download → home icon → open. No browser bar.',
+  done:'Installed — open from the icon',
+  installed:'Already installed',
+  iosTitle:'Install to Home Screen',
+  iosSub:'Runs like an app — no Safari chrome.',
+  iosSteps:['Tap Share at the bottom','Add to Home Screen','Add → open from the icon'],
+  iosOk:'Got it'
 }};
+
 let lang=localStorage.getItem('savdo_dl_lang')||(/tg/i.test(navigator.language)?'tg':/en/i.test(navigator.language)?'en':'ru');
 let deferred=null;
-window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferred=e;render()});
-function isIOS(){return /iphone|ipad|ipod/i.test(navigator.userAgent)}
-function isAndroid(){return /android/i.test(navigator.userAgent)}
-function render(){
+const ua=navigator.userAgent||'';
+const isIOS=/iphone|ipad|ipod/i.test(ua)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
+const isAndroid=/android/i.test(ua);
+function standalone(){
+  return matchMedia('(display-mode: standalone)').matches
+    || navigator.standalone===true
+    || /android-app:\/\//i.test(document.referrer||'');
+}
+
+window.addEventListener('beforeinstallprompt',e=>{
+  e.preventDefault();
+  deferred=e;
+  paint();
+});
+window.addEventListener('appinstalled',()=>{
+  deferred=null;
+  const x=T[lang]||T.ru;
+  note.textContent=x.done;
+  paint();
+  setTimeout(()=>{location.href='/?source=pwa'},600);
+});
+
+function paint(){
   const x=T[lang]||T.ru;
   localStorage.setItem('savdo_dl_lang',lang);
-  langs.innerHTML=['tg','ru','en'].map(l=>`<button class="${l===lang?'on':''}" data-l="${l}">${l.toUpperCase()}</button>`).join('');
-  document.querySelectorAll('#langs button').forEach(b=>b.onclick=()=>{lang=b.dataset.l;render()});
+  document.documentElement.lang=lang==='tg'?'tg':lang;
+  langs.innerHTML=['tg','ru','en'].map(l=>`<button type="button" class="${l===lang?'on':''}" data-l="${l}">${l.toUpperCase()}</button>`).join('');
+  langs.querySelectorAll('button').forEach(b=>b.onclick=()=>{lang=b.dataset.l;paint()});
   tag.textContent=x.tag;
-  aTitle.textContent=x.aTitle;aSub.textContent=x.aSub;aBtn.textContent=x.aBtn;aOk.textContent=x.aOk;
-  iTitle.textContent=x.iTitle;iSub.textContent=x.iSub;iBtn.textContent=x.iBtn;iOk.textContent=x.iOk;
-  openBtn.textContent=x.open;hint.textContent=x.hint;
+  storeLabel.textContent=x.store;
+  m1v.textContent=x.m1v;m1k.textContent=x.m1k;
+  m2v.textContent=x.m2v;m2k.textContent=x.m2k;
+  m3v.textContent=x.m3v;m3k.textContent=x.m3k;
+  dlBtn.textContent=standalone()?x.installed:x.dl;
+  openBtn.textContent=x.open;
+  openWeb.textContent=x.web;
+  apkBtn.textContent=x.apk;
+  apkBtn.hidden=isIOS||standalone();
+  note.textContent=x.note;
+  openBtn.hidden=!standalone();
+  openWeb.hidden=standalone();
+  dlBtn.hidden=standalone();
+  iosTitle.textContent=x.iosTitle;
+  iosSub.textContent=x.iosSub;
+  iosSteps.innerHTML=x.iosSteps.map(s=>`<li>${s}</li>`).join('');
+  iosClose.textContent=x.iosOk;
 }
-aBtn.onclick=async()=>{
-  aOk.style.display='block';iOk.style.display='none';
-  if(deferred){deferred.prompt();await deferred.userChoice;return}
-  if(isAndroid())alert((T[lang]||T.ru).aOk);
-  else location.href='/?install=1';
+
+dlBtn.onclick=async()=>{
+  if(standalone()){location.href='/';return}
+  // Android / Chrome: native install sheet (Play-like)
+  if(deferred){
+    deferred.prompt();
+    const r=await deferred.userChoice;
+    deferred=null;
+    if(r.outcome==='accepted')note.textContent=(T[lang]||T.ru).done;
+    paint();
+    return;
+  }
+  if(isIOS){
+    iosSheet.classList.add('on');
+    iosSheet.setAttribute('aria-hidden','false');
+    return;
+  }
+  // Fallback: open app with install hint
+  location.href='/?install=1&source=download';
 };
-iBtn.onclick=()=>{
-  iOk.style.display='block';aOk.style.display='none';
-  alert((T[lang]||T.ru).iOk);
+
+iosClose.onclick=()=>{
+  iosSheet.classList.remove('on');
+  iosSheet.setAttribute('aria-hidden','true');
 };
-render();
+iosSheet.onclick=e=>{if(e.target===iosSheet)iosClose.onclick()};
+
+openWeb.onclick=()=>{location.href='/'};
+paint();
+
+if('serviceWorker' in navigator){
+  navigator.serviceWorker.register('/sw.js').catch(()=>{});
+}
 </script>
 </body>
 </html>

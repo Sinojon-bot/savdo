@@ -2,18 +2,21 @@
   "id": "/",
   "name": "Savdo",
   "short_name": "Savdo",
-  "description": "Барномаи касса ва анбор. Телефон + компютер — як база.",
+  "description": "Барномаи касса ва анбор. Мисли барнома — бе суроғабарак.",
   "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",
-  "display_override": ["standalone", "minimal-ui"],
-  "orientation": "any",
-  "background_color": "#1a3c34",
-  "theme_color": "#1a3c34",
+  "display_override": ["standalone", "fullscreen", "minimal-ui"],
+  "orientation": "portrait-primary",
+  "background_color": "#0C1222",
+  "theme_color": "#0C1222",
   "lang": "tg",
   "dir": "ltr",
   "categories": ["business", "finance", "productivity"],
   "prefer_related_applications": false,
+  "launch_handler": {
+    "client_mode": ["navigate-existing", "auto"]
+  },
   "icons": [
     {
       "src": "/icons/icon-192.png",
@@ -32,6 +35,14 @@
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Касса",
+      "short_name": "Касса",
+      "url": "/#kassa",
+      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     }
   ]
 }

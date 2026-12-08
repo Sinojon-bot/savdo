@@ -37,6 +37,13 @@ exit /b 0
 :server
 echo.
 echo  Основная база. Это окно не закрывайте.
+echo  База ULTRA (не удаляется при обновлении):
+echo    1) %LOCALAPPDATA%\Savdo\data
+echo    2) Documents\Savdo-Backup
+echo    3) Desktop\Savdo-DB
+echo    4) OneDrive\Savdo-Backup (если есть)
+echo    5) папка data рядом с программой
+echo  Восстановить: RESTORE-BAZA.bat
 echo  http://127.0.0.1:4173/
 echo.
 start "" "http://127.0.0.1:4173/"

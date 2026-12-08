@@ -10,10 +10,14 @@ services:
         value: "22"
       - key: PORT
         value: "4173"
-      # GitHub PAT so DB survives Render free restarts (Settings → Environment)
+      # REQUIRED on free Render: without this, redeploy wipes the DB
       - key: SAVDO_BACKUP_TOKEN
         sync: false
+      # PRIVATE repo for the DB backup (never the public code repo!)
       - key: SAVDO_BACKUP_REPO
+        value: Sinojon-bot/savdo-baza
+      # old public backup — read only, used once to bring data over
+      - key: SAVDO_BACKUP_LEGACY_REPO
         value: Sinojon-bot/savdo
       - key: SAVDO_BACKUP_TAG
         value: savdo-data

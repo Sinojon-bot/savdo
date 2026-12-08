@@ -48,6 +48,8 @@ let authRolePick=null; // null=ask role · 'cashier' | 'director' | 'register'
 let inventDraft={}; // productId -> counted
 let needWelcome=true;
 const PERM_KEYS=['kassa','stock','customers','suppliers','cashbook','reports','analyze','audit','settings','void','discount','import','backup','staff','shops','accounting','fiscal','shift'];
+/** Rights director may grant to staff (never staff/settings/reports/delete-power). */
+const STAFF_ASSIGN_PERMS=['kassa','shift','stock','customers','suppliers','cashbook','analyze','void','discount','import','accounting','fiscal'];
 const MODE_KEY='savdo_biz_mode';
 const COMPANY_ONLY=new Set(['accounting','central','audit','shops','fiscal','company','period_lock','hub','permissions']);
 function draftMode(){return localStorage.getItem(MODE_KEY)||''}
@@ -64,25 +66,31 @@ function modeHas(feat){
 function can(perm){
   if(!state?.user)return false;
   if(COMPANY_ONLY.has(perm)&&!isCompany())return false;
+  if(state.user.is_director)return true;
   const p=state.user.permissions;
   if(Array.isArray(p)&&p.length)return p.includes(perm);
   return state.user.role!=='cashier';
 }
-function isAdminUser(){return can('settings')||can('staff')||(isCompany()&&can('shops'))||(state?.user&&state.user.role!=='cashier')}
+function isAdminUser(){return isDirectorUser()}
 function isDirectorUser(){
   return !!(state?.user?.is_director);
 }
 function unitLabel(u){return t(u==='kg'?'unit_kg':u==='l'?'unit_l':'unit_pcs')}
+function assignablePerms(){
+  return STAFF_ASSIGN_PERMS.filter(k=>!COMPANY_ONLY.has(k)||isCompany());
+}
 function permChecksHtml(selected){
   const set=new Set(selected||[]);
+  const keys=assignablePerms();
   return `<div class="wide" style="display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;margin-top:8px">
-    ${PERM_KEYS.map(k=>`<label style="display:flex;gap:8px;align-items:center;font-size:13px">
+    ${keys.map(k=>`<label style="display:flex;gap:8px;align-items:center;font-size:13px">
       <input type="checkbox" name="perm_${k}" value="1" ${set.has(k)?'checked':''} style="width:auto"> ${t('perm_'+k)}
     </label>`).join('')}
-  </div>`;
+  </div>
+  <p class="wide" style="margin:8px 0 0;color:var(--muted);font-size:12px">${t('staff_perms_hint')}</p>`;
 }
 function readPermsFromBody(b){
-  return PERM_KEYS.filter(k=>b['perm_'+k]);
+  return assignablePerms().filter(k=>b['perm_'+k]);
 }
 function sellP(p){
   // Price only from cashier input in cart — no catalog sell price.
@@ -339,6 +347,16 @@ const fmt=n=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(n/1
 const unit=()=>({TJS:'с.',USD:'$',EUR:'€',RUB:'₽'}[state?.user.currency]||'с.');
 const cash=n=>fmt(n)+' '+unit();
 const newOpId=()=>(crypto.randomUUID?crypto.randomUUID():Date.now().toString(16)+'-'+Math.random().toString(16).slice(2));
+function localToday(){
+  try{
+    const z=state?.user?.zone||'Asia/Dushanbe';
+    return new Intl.DateTimeFormat('en-CA',{timeZone:z,year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+  }catch{return new Date().toISOString().slice(0,10)}
+}
+const FAILED_KEY='savdo_op_failed';
+function readFailed(){try{return JSON.parse(localStorage.getItem(FAILED_KEY)||'[]')}catch{return[]}}
+function writeFailed(q){try{localStorage.setItem(FAILED_KEY,JSON.stringify(q.slice(-100)))}catch{}}
+const DATED_PATHS=new Set(['cart/checkout','movement','payment','supplier/payment']);
 function readQueue(){try{return JSON.parse(localStorage.getItem(QUEUE_KEY)||'[]')}catch{return[]}}
 function writeQueue(q){localStorage.setItem(QUEUE_KEY,JSON.stringify(q))}
 function queueCount(){return readQueue().length}
@@ -377,11 +395,13 @@ async function api(path,data){
     // Never queue login/register/logout — that fakes success on the wrong/empty server.
     const noQueue=/^(login|login\/pin|register|logout|app-unlock)$/.test(String(path||''));
     if(write&&isNetErr(e)&&!noQueue){
+      const body={...data};
+      if(DATED_PATHS.has(path)&&(!body.date||body.date===state?.today))body.date=localToday();
       const q=readQueue();
-      q.push({op_id,path,body:data,ts:Date.now()});
+      q.push({op_id,path,body,ts:Date.now()});
       writeQueue(q);
-      applyOffline(path,data);
-      return {ok:true,queued:true};
+      applyOffline(path,body);
+      return {ok:true,queued:true,doc_no:''};
     }
     // 401 = need login — never fall back to stale cache
     if(path==='state'&&(e.status===401||/ворид|войдите|sign in/i.test(String(e.message||'')))){
@@ -412,6 +432,34 @@ function applyOffline(path,data){
     const raw=localStorage.getItem(STATE_KEY);
     if(!raw)return;
     const s=JSON.parse(raw);
+    s.movements=s.movements||[];
+    const day=data.date||localToday();
+    if(day>String(s.today||''))s.today=day;
+    let seq=0;
+    const pend=(m)=>{s.movements.unshift({id:-(Date.now()*10+(seq++)),pending:1,date:day,paid:0,cost:0,price:0,qty:1,note:'',doc_no:'',...m})};
+    const pname=id=>(s.products.find(x=>x.id===Number(id))||{}).name||'';
+    const pcost=id=>(s.products.find(x=>x.id===Number(id))||{}).cost||0;
+    const cents=v=>Math.round((Number(v)||0)*100);
+    if(path==='cart/checkout'&&Array.isArray(data.items)){
+      const debt=data.pay==='debt';
+      for(const it of data.items){
+        const total=cents(it.price)*Number(it.qty||0);
+        pend({kind:'sale',product_id:Number(it.product),name:pname(it.product),qty:Number(it.qty||0),price:cents(it.price),cost:pcost(it.product),paid:debt?0:total,customer_id:data.customer?Number(data.customer):null,pay_method:debt?'debt':(data.pay_method||'cash')});
+        if(debt&&data.customer){const c=(s.customers||[]).find(x=>x.id===Number(data.customer));if(c)c.debt=(c.debt||0)+total}
+      }
+    }
+    if(path==='movement'){
+      if(data.kind==='expense')pend({kind:'expense',product_id:null,name:data.note||t('kind_expense'),note:data.note||'',price:cents(data.amount)});
+      else if(data.product)pend({kind:data.kind,product_id:Number(data.product),name:pname(data.product),qty:Number(data.qty||0),price:cents(data.price),cost:data.kind==='receipt'?cents(data.cost):pcost(data.product),paid:data.kind==='sale'?cents(data.price)*Number(data.qty||0):0});
+    }
+    if(path==='movement'&&data.kind==='return'){
+      const p=s.products.find(x=>x.id===Number(data.product));
+      if(p)p.stock+=Number(data.qty||0);
+    }
+    if(path==='payment'&&data.customer){
+      const c=(s.customers||[]).find(x=>x.id===Number(data.customer));
+      if(c)c.debt=Math.max(0,(c.debt||0)-cents(data.amount));
+    }
     if(path==='cart/checkout'&&Array.isArray(data.items)){
       for(const it of data.items){
         const p=s.products.find(x=>x.id===Number(it.product));
@@ -449,7 +497,7 @@ async function hubAlive(){
     const timer=ctrl?setTimeout(()=>ctrl.abort(),5000):null;
     try{
       const r=await fetch(apiUrl('sync/info'),{
-        method:'GET',credentials:'include',headers:{'X-Savdo-Lang':lang},cache:'no-store',
+        method:'GET',credentials:'include',headers:apiHeaders(),cache:'no-store',
         signal:ctrl?ctrl.signal:undefined
       });
       return r.ok;
@@ -459,44 +507,62 @@ async function hubAlive(){
 async function fetchHubInfo(){
   try{
     if(!hubBase())return null;
-    const r=await fetch(apiUrl('sync/info'),{method:'GET',credentials:'include',headers:{'X-Savdo-Lang':lang},cache:'no-store'});
+    const r=await fetch(apiUrl('sync/info'),{method:'GET',credentials:'include',headers:apiHeaders(),cache:'no-store'});
     if(!r.ok)return null;
     return await r.json();
   }catch{return null}
 }
 async function syncNow(opts={}){
   if(syncing)return false;
+  syncing=true; // claim the lock BEFORE any await (online event + timer can race)
   const quiet=!!opts.quiet;
-  const alive=await hubAlive();
+  let alive=false;
+  try{alive=await hubAlive()}catch{alive=false}
   if(!alive){
+    syncing=false;
     if(state){state._offline=true;render()}
-    if(!quiet)toast(navigator.onLine?t('hub_down'):t('no_net'));
+    if(!quiet)toast(t('no_net'));
     return false;
   }
-  syncing=true;if(state)render();
+  if(state)render();
   try{
     const q=readQueue();
-    let done=0;
+    let done=0,failed=0;
     for(let i=0;i<q.length;i++){
       const op=q[i];
+      let r,b;
       try{
-        const r=await fetch(apiUrl(op.path),{
+        r=await fetch(apiUrl(op.path),{
           method:'POST',
           credentials:'include',
-          headers:{'Content-Type':'application/json','X-Savdo-Lang':lang,'X-Savdo-Op':op.op_id||''},
+          headers:apiHeaders({'Content-Type':'application/json','X-Savdo-Op':op.op_id||''}),
           body:JSON.stringify({...op.body,op_id:op.op_id})
         });
-        const b=await r.json();
-        if(!r.ok)throw Error(b.error||t('err'));
-        done++;
+        try{b=await r.json()}catch{b={}}
       }catch(e){
+        // Network still down → keep the rest for later, in order.
         writeQueue(q.slice(i));
         if(state){state._offline=true;render()}
-        if(!quiet)toast(isNetErr(e)?t('hub_down'):(t('sync')+': '+e.message));
+        if(!quiet)toast(t('no_net'));
         return false;
       }
+      if(r.ok){done++;writeQueue(q.slice(i+1));continue}
+      if(r.status===401||r.status>=500||r.status===408||r.status===429){
+        // Need login / server busy → stop, retry later without losing anything.
+        writeQueue(q.slice(i));
+        if(!quiet)toast(t('sync')+': '+(b.error||r.status));
+        return false;
+      }
+      // Business error (e.g. not enough stock because another phone sold it):
+      // save it for the director to see and continue with the next operation.
+      const f=readFailed();
+      f.push({...op,error:b.error||String(r.status),failed_at:Date.now()});
+      writeFailed(f);
+      failed++;
+      writeQueue(q.slice(i+1));
     }
     writeQueue([]);
+    if(failed)setTimeout(()=>toast(t('sync_failed',{n:failed})),1200);
     if(state)delete state._offline;
     await load();
     const info=await fetchHubInfo();
@@ -576,19 +642,21 @@ async function load(){
       return;
     }
     setDraftMode(state.user.biz_mode);
-    const allowed=['settings'];
-    if(can('kassa')||can('shift'))allowed.unshift('kassa');
+    const allowed=[];
+    if(can('kassa')||can('shift'))allowed.push('kassa');
     if(can('reports')||can('analyze')||can('stock'))allowed.unshift('home');
     if(can('stock'))allowed.push('stock');
     if(can('customers'))allowed.push('customers');
     if(can('suppliers'))allowed.push('suppliers');
     if(can('cashbook'))allowed.push('cashbook');
-    if(can('reports'))allowed.push('reports');
+    if(can('reports')&&isDirectorUser())allowed.push('reports');
     if(can('analyze'))allowed.push('analyze');
     if(can('audit')&&modeHas('audit'))allowed.push('audit');
     if(can('accounting')&&modeHas('accounting'))allowed.push('accounting');
     if(can('shops')&&modeHas('central'))allowed.push('central');
-    if(!allowed.includes(view))view=allowed.includes('home')?'home':(allowed.includes('kassa')?'kassa':'settings');
+    if(isDirectorUser())allowed.push('settings');
+    if(!allowed.length)allowed.push('kassa');
+    if(!allowed.includes(view))view=allowed.includes('home')?'home':(allowed.includes('kassa')?'kassa':allowed[0]);
     document.body.classList.remove('auth-open');
     document.body.classList.add('app-ready');
     render();
@@ -696,6 +764,7 @@ async function auth(){
         <button type="button" class="primary role-btn" id="roleCashier" style="width:100%;margin:0 0 10px">${t('role_cashier')}</button>
         <button type="button" class="outline role-btn" id="roleDirector">${t('role_director')}</button>
         <button class="switch" id="modeBtn" type="button">${t('mode_change')}</button>
+        <a class="switch" href="/privacy.html">${t('privacy')}</a>
       </div></section>
     </div>`;
     wireServerBanner();
@@ -736,6 +805,7 @@ async function auth(){
       ${!isCashier?`<button class="switch" id="switchBtn" type="button">${isReg?t('have_account'):t('new_account')}</button>`:''}
       <button class="switch" id="backRole" type="button">${t('role_back')}</button>
       <button class="switch" id="modeBtn" type="button">${t('mode_change')}</button>
+      <a class="switch" href="/privacy.html">${t('privacy')}</a>
     </div></section>
   </div>`;
   wireServerBanner();
@@ -812,27 +882,68 @@ async function auth(){
   };
 }
 
+const ICONS={
+  home:'<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M10 21v-6h4v6"/>',
+  kassa:'<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M7 20h10M12 16v4M7 8h4M7 12h2"/>',
+  stock:'<path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/>',
+  customers:'<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c.8-3.5 3.4-5.5 6.5-5.5s5.7 2 6.5 5.5"/><path d="M16 4.5a3.5 3.5 0 0 1 0 7M18.5 14.8c1.5.8 2.6 2.6 3 5.2"/>',
+  suppliers:'<path d="M3 7h11v9H3zM14 10h4l3 3v3h-7"/><circle cx="7" cy="18" r="2"/><circle cx="17" cy="18" r="2"/>',
+  cashbook:'<path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5z"/><path d="M4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/><path d="M9 8h7M9 12h5"/>',
+  analyze:'<path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 6-7"/>',
+  reports:'<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>',
+  accounting:'<path d="M5 4h14M5 20h14M8 4l8 8-8 8"/>',
+  central:'<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  audit:'<path d="M9 5h11M9 12h11M9 19h11"/><circle cx="4.5" cy="5" r="1.2"/><circle cx="4.5" cy="12" r="1.2"/><circle cx="4.5" cy="19" r="1.2"/>',
+  settings:'<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>',
+  more:'<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
+  logout:'<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9"/>',
+  search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  trash:'<path d="M3 6h18M8 6V4h8v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6M10 11v6M14 11v6"/>',
+  send:'<path d="M22 2 11 13M22 2l-7 20-4-9-9-4z"/>',
+  alert:'<path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0zM12 9v4M12 17h.01"/>',
+  store:'<path d="M3 9 4.5 4h15L21 9M3 9v11h18V9M3 9h18M9 20v-6h6v6"/>',
+  warehouse:'<path d="M3 21V8l9-5 9 5v13"/><path d="M7 21v-8h10v8M7 17h10"/>',
+  plus:'<path d="M12 5v14M5 12h14"/>',
+  x:'<path d="M18 6 6 18M6 6l12 12"/>',
+  cart:'<circle cx="9" cy="20" r="1.5"/><circle cx="18" cy="20" r="1.5"/><path d="M2 3h3l2.7 12.4a2 2 0 0 0 2 1.6h8.6a2 2 0 0 0 2-1.6L22 7H6"/>',
+  chevron:'<path d="m6 9 6 6 6-6"/>',
+  globe:'<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>'
+};
+function ic(name,cls='i'){return `<svg class="${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]||ICONS.more}</svg>`}
+function initials(name){
+  const w=String(name||'').trim().split(/\s+/).filter(Boolean);
+  return ((w[0]||'?')[0]+((w[1]||'')[0]||'')).toUpperCase();
+}
+function hueOf(str){let h=0;for(const ch of String(str||''))h=(h*31+ch.charCodeAt(0))>>>0;return h%360}
+function tileBg(name){const h=hueOf(name);return `background:linear-gradient(145deg,hsl(${h} 62% 58%),hsl(${(h+24)%360} 58% 44%))`}
+function isWarehouse(){return state?.user?.shop_type==='warehouse'}
+function shopIcon(s){return s&&s.type==='warehouse'?'▦ ':''}
+function openMore(){document.querySelector('#moreSheet')?.classList.add('open')}
+function closeMore(){document.querySelector('#moreSheet')?.classList.remove('open')}
+window.openMore=openMore;window.closeMore=closeMore;
+function scrollToCart(){document.querySelector('#cartBox')?.scrollIntoView({behavior:'smooth',block:'start'})}
+window.scrollToCart=scrollToCart;
 const navs=()=>{
   const all=[
-    ['home','⌂',t('nav_home'),()=>can('reports')||can('analyze')||can('stock')],
-    ['kassa','◉',t('nav_kassa'),()=>can('kassa')||can('shift')],
-    ['stock','▤',t('nav_stock'),()=>can('stock')],
-    ['customers','☺',t('nav_customers'),()=>can('customers')],
-    ['suppliers','▣',t('nav_suppliers'),()=>can('suppliers')],
-    ['cashbook','◎',t('nav_cashbook'),()=>can('cashbook')],
-    ['analyze','★',t('nav_analyze'),()=>can('analyze')],
-    ['reports','▥',t('nav_reports'),()=>isDirectorUser()&&can('reports')],
-    ['accounting','Σ',t('nav_accounting'),()=>can('accounting')&&modeHas('accounting')],
-    ['central','◈',t('nav_central'),()=>can('shops')&&modeHas('central')],
-    ['audit','☰',t('nav_audit'),()=>can('audit')&&modeHas('audit')],
-    ['settings','⚙',t('nav_settings'),()=>isDirectorUser()||state?.user?.role!=='cashier']
+    ['home','home',t('nav_home'),()=>can('reports')||can('analyze')||can('stock')],
+    ['kassa','kassa',t('nav_kassa'),()=>can('kassa')||can('shift')],
+    ['stock','stock',t('nav_stock'),()=>can('stock')],
+    ['customers','customers',t('nav_customers'),()=>can('customers')],
+    ['suppliers','suppliers',t('nav_suppliers'),()=>can('suppliers')],
+    ['cashbook','cashbook',t('nav_cashbook'),()=>can('cashbook')],
+    ['analyze','analyze',t('nav_analyze'),()=>can('analyze')],
+    ['reports','reports',t('nav_reports'),()=>isDirectorUser()&&can('reports')],
+    ['accounting','accounting',t('nav_accounting'),()=>can('accounting')&&modeHas('accounting')],
+    ['central','central',t('nav_central'),()=>can('shops')&&modeHas('central')],
+    ['audit','audit',t('nav_audit'),()=>can('audit')&&modeHas('audit')],
+    ['settings','settings',t('nav_settings'),()=>isDirectorUser()]
   ];
   return all.filter(([, , ,ok])=>ok());
 };
 
 function go(k){
   const allowed=navs().map(n=>n[0]);
-  if(!allowed.includes(k)){toast(t('cashier_only'));k=allowed[0]||'settings'}
+  if(!allowed.includes(k)){toast(t('cashier_only'));k=allowed[0]||'kassa'}
   view=k;search='';tab='all';cat='all';location.hash=k;render();
 }
 function dayBefore(iso){
@@ -916,8 +1027,8 @@ function homePage(){
   </div>`;
 }
 function productPhoto(p,cls='ph'){
-  if(p?.image)return `<div class="${cls}"><img src="${p.image}" alt=""></div>`;
-  return `<div class="${cls}">▣</div>`;
+  if(p?.image)return `<div class="${cls}"><img src="${p.image}" alt="" loading="lazy"></div>`;
+  return `<div class="${cls}" style="${tileBg(p?.name)}">${esc(initials(p?.name))}</div>`;
 }
 function compressImage(file){
   return new Promise((resolve,reject)=>{
@@ -959,9 +1070,9 @@ function stats(){
 }
 function kindLabel(k,m){
   if(m&&isOpeningDebt(m))return t('opening_debt');
-  return{sale:t('kind_sale'),receipt:t('kind_receipt'),expense:t('kind_expense'),return:t('kind_return'),writeoff:t('kind_writeoff'),adjust:t('kind_adjust')}[k]||k;
+  return{sale:t('kind_sale'),receipt:t('kind_receipt'),expense:t('kind_expense'),return:t('kind_return'),writeoff:t('kind_writeoff'),adjust:t('kind_adjust'),transfer_out:t('kind_transfer_out'),transfer_in:t('kind_transfer_in')}[k]||k;
 }
-function kindPill(k){return`pill ${k==='expense'||k==='return'?(k==='expense'?'warn':'return'):k==='receipt'?'gray':''}`}
+function kindPill(k){return`pill ${k==='transfer_out'||k==='transfer_in'?'move':k==='expense'||k==='return'?(k==='expense'?'warn':'return'):k==='receipt'?'gray':k==='writeoff'?'debt':''}`}
 
 function render(){
   const s=stats();
@@ -969,48 +1080,100 @@ function render(){
   const low=state.products.filter(isLow);
   const out=state.products.filter(isOut);
   const debtors=(state.customers||[]).filter(c=>c.debt>0).length;
-  const title=navs().find(n=>n[0]===view)[2];
-  const alertHtml=(low.length||out.length)?`
+  const navList=navs();
+  const cur=navList.find(n=>n[0]===view)||navList[0];
+  const title=cur?cur[2]:'';
+  const showAlerts=view==='home'||view==='stock';
+  const alertHtml=showAlerts&&(low.length||out.length)?`
     <div class="low-banner">
       <div>
-        <b>⚠ ${t('low_stock_banner')}</b>
+        <b>${ic('alert')} ${t('low_stock_banner')}</b>
         <p>${out.length?t('out_count',{n:out.length}):''}${low.length?t('low_count',{n:low.length,limit}):''}${t('threshold_settings',{limit})}</p>
       </div>
-      <button onclick="go('stock')">${t('view_stock')}</button>
+      ${view!=='stock'?`<button onclick="go('stock')">${t('view_stock')}</button>`:''}
     </div>`:'';
   const qn=queueCount();
   const offline=!!state._offline;
-  const syncHtml=(offline||qn)?`<div class="sync-bar ${offline?'off':'queue'}">
-      <span>${offline?t('offline_queue'):t('queue_ops',{n:qn})}</span>
+  const fq=readFailed().length;
+  const syncHtml=(offline||qn||fq)?`<div class="sync-bar ${offline?'off':fq?'fail':'queue'}">
+      <span class="sb-dot"></span>
+      <span style="flex:1">${offline?t('offline_mode',{n:qn}):qn?t('queue_ops',{n:qn}):''}${fq?(offline||qn?' · ':'')+t('sync_failed',{n:fq}):''}</span>
+      ${fq?`<button class="outline" onclick="showFailedOps()">${t('show')}</button>`:''}
+      ${!offline&&qn?`<button class="outline" onclick="syncNow()">${t('sync_now')}</button>`:''}
     </div>`:'';
+  const shops=state.shops||[];
+  const multiShop=isCompany()&&(shops.length>1||can('shops'));
+  const activeShop=shops.find(x=>Number(x.id)===Number(state.user.active_shop_id));
+  const whHtml=isWarehouse()&&(view==='home'||view==='stock')&&shops.length>1&&can('stock')?`<div class="wh-banner">
+      <div><b>${ic('warehouse')} ${t('wh_banner_title')}</b><p>${t('wh_banner_hint')}</p></div>
+      <button onclick="openWarehouseSend()">${ic('send')} ${t('wh_send')}</button>
+    </div>`:'';
+  const isCashier=state.user.role==='cashier';
+  const whoName=isCashier?(state.user.cashier_name||state.user.login||state.user.phone||''):(state.user.cashier_name||state.user.name);
+  const roleLbl=isCashier?t('role_cashier'):(state.user.is_director?t('role_director'):t('role_admin'));
+  const shopSelect=multiShop?`<select onchange="switchShop(this.value)" aria-label="${t('switch_shop')}">
+      ${(shops.length?shops:[{id:state.user.active_shop_id,name:state.user.name}]).map(x=>`<option value="${x.id}" ${Number(x.id)===Number(state.user.active_shop_id)?'selected':''}>${x.type==='warehouse'?t('type_warehouse')+' · ':''}${esc(x.name)}</option>`).join('')}
+    </select>`:'';
+  const langSel=`<select class="lang-select" onchange="setLang(this.value)" aria-label="${t('language')}">${LANGS.map(l=>`<option value="${l}" ${lang===l?'selected':''}>${LANG_LABELS[l]||l}</option>`).join('')}</select>`;
+  // Mobile tab bar: 4 main + more
+  const prefer=['home','kassa','stock','customers','reports','settings'];
+  const mainTabs=prefer.filter(k=>navList.some(n=>n[0]===k)).slice(0,4).map(k=>navList.find(n=>n[0]===k));
+  const restTabs=navList.filter(n=>!mainTabs.includes(n));
+  const moreActive=restTabs.some(n=>n[0]===view);
+  const {count:cartCount,payable:cartPayable}=view==='kassa'?cartTotals():{count:0,payable:0};
+  const fab=view==='kassa'&&cartCount>0;
   document.querySelector('#app').innerHTML=`
-  <div class="app">
+  <div class="app${fab?' has-fab':''}">
     <aside>
-      <div class="brand"><span class="mark">S</span>Savdo</div>
+      <div class="brand"><span class="mark">S</span><div>Savdo<small>${esc(activeShop?.name||state.user.name)}</small></div></div>
+      ${shopSelect?`<div class="shop-switch"><div class="lbl">${t('switch_shop')}</div>${shopSelect}</div>`:''}
       <div class="nav-label">${t('menu')}</div>
-      <nav>${navs().map(([k,i,n])=>`<button class="${view===k?'active':''}" onclick="go('${k}')"><span>${i}</span>${n}</button>`).join('')}</nav>
-      ${isCompany()&&((state.shops||[]).length>1||can('shops'))?`<div class="shop-switch" style="padding:10px 14px 0">
-        <div style="font-size:11px;color:var(--muted);font-weight:700;margin-bottom:6px">${t('switch_shop')}</div>
-        <select onchange="switchShop(this.value)" style="width:100%;font-size:13px">
-          ${(state.shops||[{id:state.user.active_shop_id,name:state.user.name}]).map(s=>`<option value="${s.id}" ${Number(s.id)===Number(state.user.active_shop_id)?'selected':''}>${esc(s.name)}</option>`).join('')}
-        </select>
-      </div>`:''}
-      <div class="aside-foot"><b>${esc(state.user.role==='cashier'?(state.user.cashier_name||state.user.login||state.user.phone||''):state.user.name)}</b>${state.user.role==='cashier'?` · ${t('role_cashier')}`:` · ${state.user.currency}`} · ${isCompany()?t('mode_company_badge'):t('mode_shop_badge')}<br>${state.user.phone||state.user.login?`<span style="font-size:11px;color:var(--muted)">${esc(state.user.phone||state.user.login)}</span><br>`:''}<button class="outline" style="padding:6px 10px;margin-top:10px;font-size:12px" onclick="logout()">${t('logout')}</button></div>
+      <nav>${navList.map(([k,i,n])=>`<button class="${view===k?'active':''}" onclick="go('${k}')">${ic(i)}<span>${n}</span></button>`).join('')}</nav>
+      <div class="aside-foot">
+        <div class="avatar">${esc(initials(whoName))}</div>
+        <div class="who"><b>${esc(whoName)}</b><span>${roleLbl}${state.user.phone?' · '+esc(state.user.phone):''}</span></div>
+        <button class="icon-btn" title="${t('logout')}" onclick="logout()">${ic('logout')}</button>
+      </div>
+      <div class="aside-links"><a href="/download" target="_blank" rel="noopener">${t('download_page')}</a><a href="/privacy.html">${t('privacy')}</a></div>
     </aside>
     <main>
+      <div class="mobile-top">
+        <span class="mark">S</span>
+        <button class="shop-btn" onclick="openMore()"><b>${isWarehouse()?ic('warehouse'):''}${esc(activeShop?.name||state.user.name)}${multiShop?ic('chevron'):''}</b><span>${(whoName&&whoName!==(activeShop?.name||state.user.name))?esc(whoName)+' · ':''}${roleLbl} · ${state.today}</span></button>
+        ${low.length||out.length?`<button class="icon-btn" onclick="go('stock')" title="${t('low_stock')}">${ic('alert')}<i class="dot"></i></button>`:''}
+      </div>
       <div class="top">
-        <div><h1>${title}</h1><p>${esc(state.user.name)} · ${state.today}</p></div>
-        <div class="chips">${langSwitcherHtml(true)}
-          ${debtors?`<span class="chip">${t('debtors',{n:debtors})}</span>`:''}
+        <div><div class="title-row"><h1>${title}</h1>${isWarehouse()?`<span class="chip brand">${ic('warehouse')} ${t('type_warehouse')}</span>`:''}</div><p>${esc(activeShop?.name||state.user.name)} · ${state.today}</p></div>
+        <div class="chips">
+          ${debtors?`<span class="chip hide-m" onclick="go('customers')" style="cursor:pointer">${t('debtors',{n:debtors})}</span>`:''}
           ${low.length||out.length
-            ?`<span class="chip danger" onclick="go('stock')" style="cursor:pointer">${out.length?t('out_short',{n:out.length}):''}${low.length?t('low_short',{n:low.length}):''}</span>`:`<span class="chip ok">${t('stock_ok')}</span>`}
+            ?`<span class="chip danger hide-m" onclick="go('stock')">${ic('alert')} ${out.length?t('out_short',{n:out.length}):''}${low.length?t('low_short',{n:low.length}):''}</span>`:`<span class="chip ok hide-m">${t('stock_ok')}</span>`}
+          ${langSel}
         </div>
       </div>
-      ${installBannerHtml()}
+      ${view==='home'?installBannerHtml():''}
       ${syncHtml}
+      ${whHtml}
       ${alertHtml}
       ${page(s)}
     </main>
+    ${fab?`<div class="cart-fab"><div class="cf-info"><small>${ic('cart')} ${t('cart')} · ${cartCount}</small><b>${cash(cartPayable)}</b></div><button onclick="scrollToCart()">${t('cart_go')}</button></div>`:''}
+    <nav class="tabbar">
+      ${mainTabs.map(([k,i,n])=>`<button class="${view===k?'active':''}" onclick="go('${k}')">${ic(i)}<span>${n}</span></button>`).join('')}
+      <button class="${moreActive?'active':''}" onclick="openMore()">${ic('more')}<span>${t('nav_more')}</span></button>
+    </nav>
+    <div class="more-sheet" id="moreSheet">
+      <div class="scrim" onclick="closeMore()"></div>
+      <div class="sheet">
+        <div class="grab"></div>
+        <div class="sheet-user"><div class="avatar">${esc(initials(whoName))}</div><div><b>${esc(whoName)}</b><span>${roleLbl} · ${esc(activeShop?.name||state.user.name)}</span></div>
+          <button class="icon-btn outline" onclick="logout()" title="${t('logout')}">${ic('logout')}</button></div>
+        ${shopSelect?`<h3>${t('switch_shop')}</h3><div class="sheet-row">${shopSelect}</div>`:''}
+        ${restTabs.length?`<h3>${t('menu')}</h3><div class="sheet-grid">${restTabs.map(([k,i,n])=>`<button class="${view===k?'active':''}" onclick="closeMore();go('${k}')">${ic(i)}<span>${n}</span></button>`).join('')}</div>`:''}
+        <h3>${t('language')}</h3><div class="sheet-row">${langSel}</div>
+        <div class="sheet-row" style="font-size:12px;gap:14px;padding:4px"><a href="/download" target="_blank" rel="noopener" style="color:var(--brand);font-weight:700">${t('download_page')}</a><a href="/privacy.html" style="color:var(--muted)">${t('privacy')}</a></div>
+      </div>
+    </div>
   </div>`;
   if(view==='settings'){
     document.querySelector('#settingsForm')?.addEventListener('submit',saveSettings);
@@ -1504,6 +1667,7 @@ function onBarcodeEnter(el){
 }
 function kindsLabel(lines){return t('kinds_of',{n:lines.length})}
 async function voidLastCart(){
+  if(!isDirectorUser()){toast(t('director_only'));return}
   if(!confirm(t('void_confirm')))return;
   const needPin=!!state.user.has_void_pin;
   if(needPin){
@@ -1542,7 +1706,7 @@ function kassaPage(s){
   const {lines,count,sum,discount,pointsDisc,redeem,have,maxRedeem,payable,vat,vatPct,kinds}=cartTotals();
   return `
   ${shiftBarHtml()}
-  <div class="stats">
+  <div class="stats kassa-stats">
     <div class="stat dark"><span>${t('sales_today')}</span><strong>${cash(s.rev)}</strong></div>
     <div class="stat"><span>${t('profit')}</span><strong>${cash(s.profit)}</strong></div>
     <div class="stat"><span>${t('debts')}</span><strong>${cash(s.debt)}</strong></div>
@@ -1551,8 +1715,8 @@ function kassaPage(s){
     <section class="panel sell-box">
       <h2>${t('tap_product')}</h2>
       <div class="hint">${t('cart_hint')}</div>
-      <div class="toolbar" style="padding:0 0 10px">
-        <input id="kassaSearch" placeholder="${t('search')}" value="${esc(search)}" oninput="search=this.value;render()">
+      <div class="toolbar kassa-tools" style="padding:0 0 10px">
+        <div class="search-in">${ic('search')}<input id="kassaSearch" placeholder="${t('search')}" value="${esc(search)}" oninput="search=this.value;render();const k=document.querySelector('#kassaSearch');if(k){k.focus();k.setSelectionRange(k.value.length,k.value.length)}"></div>
         <input placeholder="${t('barcode_ph')}" inputmode="numeric" onkeydown="if(event.key==='Enter'){event.preventDefault();onBarcodeEnter(this)}">
         <button class="outline" type="button" onclick="startCamScan()" title="${t('scan_cam')}">📷</button>
         <button class="outline" type="button" onclick="startVoiceSearch()" title="${t('voice_search')}">🎙</button>
@@ -1567,7 +1731,8 @@ function kassaPage(s){
           const avail=whStock(p);
           const low=isLow(p);
           const ex=expiryStatus(p);
-          return `<button class="pbtn ${avail<=0?'out':''} ${low?'low':''}" onclick="addToCart(${p.id})" ${avail<=0?'disabled':''}>
+          return `<button class="pbtn ${avail<=0?'out':''} ${low?'low':''} ${inCart?'incart':''}" onclick="addToCart(${p.id})" ${avail<=0?'disabled':''}>
+            ${inCart?`<span class="qty-badge">${inCart}</span>`:''}
             ${productPhoto(p)}
             <b>${esc(p.name)}</b>
             <small>${esc(p.category)} · ${avail} ${unitLabel(p.unit)}${inCart?' · '+t('in_cart',{n:inCart}):''}${low?' · '+t('low_tag'):''}${ex==='expired'?' · '+t('expired'):ex==='soon'?' · '+t('expiry_soon'):''}</small>
@@ -1575,7 +1740,7 @@ function kassaPage(s){
         }).join('')||`<div class="empty"><p>${t('empty_cat')}</p></div>`}
       </div>
     </section>
-    <section class="cart-box">
+    <section class="cart-box" id="cartBox">
       <div class="cart-total">
         <div class="lbl">${t('cart_total')}</div>
         <div class="sum">${cash(payable)}</div>
@@ -1632,13 +1797,15 @@ function kassaPage(s){
           }).join(''):`<div class="empty"><p>${t('tap_left')}</p></div>`}
         </div>
       </div>
-      <button class="outline" onclick="printCartDraft()">${t('cart_receipt')}</button>
-      ${state.user.printer_enabled?`<button class="outline" onclick="printThermalDraft()">${t('print_thermal')}</button>`:''}
-      <button class="outline" onclick="openLastPartialReturn()">${t('partial_return')}</button>
-      ${isAdminUser()?`<button class="outline" onclick="voidLastCart()">${t('void_last')}</button>`:''}
-      <button class="outline" onclick="openMove('receipt')">${t('plus_receipt')}</button>
-      <button class="outline" onclick="openMove('expense')">${t('plus_expense')}</button>
-      <button class="outline" onclick="openMove('writeoff')">${t('plus_writeoff')}</button>
+      <div class="kassa-more">
+        <button class="outline" onclick="openMove('receipt')">${t('plus_receipt')}</button>
+        <button class="outline" onclick="openMove('expense')">${t('plus_expense')}</button>
+        <button class="outline" onclick="openMove('writeoff')">${t('plus_writeoff')}</button>
+        <button class="outline" onclick="openLastPartialReturn()">${t('partial_return')}</button>
+        <button class="outline" onclick="printCartDraft()">${t('cart_receipt')}</button>
+        ${state.user.printer_enabled?`<button class="outline" onclick="printThermalDraft()">${t('print_thermal')}</button>`:''}
+        ${isAdminUser()?`<button class="outline wide" onclick="voidLastCart()">${t('void_last')}</button>`:''}
+      </div>
     </section>
   </div>`;
 }
@@ -1652,6 +1819,7 @@ function stockPage(){
       <div class="acts">
         <button class="outline" onclick="printPriceTags()">${t('price_tags')}</button>
         <button class="outline" onclick="openQuickBuy()">${t('quick_buy')}</button>
+        ${(state.shops||[]).length>1?`<button class="${isWarehouse()?'primary':'outline'}" onclick="openWarehouseSend()">${t(isWarehouse()?'wh_send':'wh_send_other')}</button>`:''}
         <button class="outline" onclick="openTransfer()">${t('transfer')}</button>
         <button class="outline" onclick="openInventory()">${t('inventory')}</button>
         <button class="outline" onclick="openMove('writeoff')">${t('writeoff')}</button>
@@ -1659,25 +1827,25 @@ function stockPage(){
       </div>
     </div>
     <div class="toolbar">
-      <input placeholder="${t('search')}" value="${esc(search)}" oninput="search=this.value;render()">
+      <div class="search-in">${ic('search')}<input id="stockSearch" placeholder="${t('search')}" value="${esc(search)}" oninput="search=this.value;render();const k=document.querySelector('#stockSearch');if(k){k.focus();k.setSelectionRange(k.value.length,k.value.length)}"></div>
       <button class="outline" onclick="exportCSV('products')">Excel</button>
       ${can('import')?`<label class="outline" style="display:inline-flex;align-items:center;cursor:pointer;margin:0" title="${t('import_hint')}">${t('import_csv')}<input id="importCsvFile" type="file" accept=".csv,text/csv" hidden></label>`:''}
     </div>
-    ${list.length?`<div class="tablewrap"><table>
+    ${list.length?`<div class="tablewrap"><table class="cards">
       <thead><tr><th>${t('product')}</th><th>${t('cost')}</th><th>${esc(whName(1))}</th><th>${esc(whName(2))}</th><th>${t('status')}</th><th></th></tr></thead>
       <tbody>${list.map(p=>{
         const total=p.stock+(Number(p.stock2)||0);
         const ex=expiryStatus(p);
         return `<tr class="${isLow(p)||isOut(p)||ex==='expired'?'low-row':''}">
-        <td><div style="display:flex;gap:10px;align-items:center">${productPhoto(p,'thumb')}<div><b>${esc(p.name)}</b><div style="color:var(--muted);font-size:12px">${esc(p.category)} · ${unitLabel(p.unit)}${p.expiry?' · '+t('expiry')+' '+esc(p.expiry):''}${ex==='soon'?' · '+t('expiry_soon'):ex==='expired'?' · '+t('expired'):''}</div></div></div></td>
-        <td>${cash(p.cost)}</td>
-        <td><b>${p.stock}</b></td>
-        <td><b>${Number(p.stock2)||0}</b></td>
-        <td><span class="pill ${total===0?'gray':isLow(p)||ex?'warn':''}">${total===0?t('status_out'):isLow(p)?'≤'+lowLimit():ex==='expired'?t('expired'):t('status_ok')}</span></td>
+        <td class="card-head"><div style="display:flex;gap:10px;align-items:center">${productPhoto(p,'thumb')}<div><b>${esc(p.name)}</b><div style="color:var(--muted);font-size:12px">${esc(p.category)} · ${unitLabel(p.unit)}${p.expiry?' · '+t('expiry')+' '+esc(p.expiry):''}${ex==='soon'?' · '+t('expiry_soon'):ex==='expired'?' · '+t('expired'):''}</div></div></div></td>
+        <td data-label="${t('cost')}">${cash(p.cost)}</td>
+        <td data-label="${esc(whName(1))}"><b>${p.stock}</b></td>
+        <td data-label="${esc(whName(2))}"><b>${Number(p.stock2)||0}</b></td>
+        <td data-label="${t('status')}"><span class="pill ${total===0?'gray':isLow(p)||ex?'warn':''}">${total===0?t('status_out'):isLow(p)?'≤'+lowLimit():ex==='expired'?t('expired'):t('status_ok')}</span></td>
         <td class="acts">
           <button class="gold" onclick="quickSale(${p.id})" ${whStock(p)<=0?'disabled':''}>${t('sell')}</button>
-          <button class="outline" onclick="openProductById(${p.id})">${t('edit')}</button>
-          <button class="danger" onclick="archiveProduct(${p.id})">${t('hide')}</button>
+          ${can('stock')?`<button class="outline" onclick="openProductById(${p.id})">${t('edit')}</button>`:''}
+          ${isDirectorUser()?`<button class="danger" onclick="archiveProduct(${p.id})">${t('hide')}</button>`:''}
         </td>
       </tr>`;
       }).join('')}</tbody>
@@ -1715,14 +1883,14 @@ function customersPage(s){
           <button class="outline" onclick="openOpeningDebt(${c.id})">${t('opening_debt')}</button>
           ${c.debt?`<button class="gold" onclick="openPayment(${c.id})">${t('payment')}</button>`:''}
           <button class="outline" onclick='openCustomer(${JSON.stringify({id:c.id,name:c.name,phone:c.phone,note:c.note})})'>${t('edit')}</button>
-          <button class="danger" onclick="archiveCustomer(${c.id})">${t('hide')}</button>
+          ${isDirectorUser()?`<button class="danger" onclick="archiveCustomer(${c.id})">${t('hide')}</button>`:''}
         </td>
       </tr>`).join('')}</tbody>
     </table></div>`:`<div class="empty"><h3>${t('no_customers')}</h3><p>${t('debt_need_customer')}</p><button class="primary" onclick="openCustomer()">${t('plus_add')}</button></div>`}
   </div>
   ${pays.length?`<div class="panel" style="margin-top:12px"><div class="panel-h"><h2>${t('recent_payments')}</h2></div>
-    <div class="tablewrap"><table><thead><tr><th>${t('customer')}</th><th>${t('date')}</th><th>${t('amount')}</th></tr></thead>
-    <tbody>${pays.map(p=>`<tr><td>${esc(p.customer_name)}</td><td>${p.date}</td><td>${cash(p.amount)}</td></tr>`).join('')}</tbody></table></div></div>`:''}
+    <div class="tablewrap"><table><thead><tr><th>${t('customer')}</th><th>${t('date')}</th><th>${t('amount')}</th><th></th></tr></thead>
+    <tbody>${pays.map(p=>`<tr><td>${esc(p.customer_name)}</td><td>${p.date}</td><td>${cash(p.amount)}</td><td class="acts">${isDirectorUser()?`<button class="danger del-btn" title="${t('delete_op')}" onclick="deletePayment(${p.id})">${ic('trash')}</button>`:''}</td></tr>`).join('')}</tbody></table></div></div>`:''}
   ${openingDebtPanel('customer')}`;
 }
 
@@ -1810,7 +1978,8 @@ function reportsPage(s){
     receipt:s.m.filter(m=>m.kind==='receipt'&&!isOpeningDebt(m)),
     expense:s.m.filter(m=>m.kind==='expense'),
     writeoff:s.m.filter(m=>m.kind==='writeoff'),
-    adjust:s.m.filter(m=>m.kind==='adjust')
+    adjust:s.m.filter(m=>m.kind==='adjust'),
+    transfer:s.m.filter(m=>m.kind==='transfer_out'||m.kind==='transfer_in')
   };
   const rows=kinds[tab]||s.m;
 
@@ -1849,24 +2018,26 @@ function reportsPage(s){
   </div>
   <div class="panel">
     <div class="tabs">
-      ${[['all',t('all')],['sale',t('kind_sale')],['receipt',t('kind_receipt')],['expense',t('expenses')],['writeoff',t('kind_writeoff')],['adjust',t('kind_adjust')]].map(([k,n])=>`<button class="${tab===k?'active':''}" onclick="tab='${k}';render()">${n}</button>`).join('')}
+      ${[['all',t('all')],['sale',t('kind_sale')],['receipt',t('kind_receipt')],['expense',t('expenses')],['writeoff',t('kind_writeoff')],['adjust',t('kind_adjust')],['transfer',t('kind_transfer')]].map(([k,n])=>`<button class="${tab===k?'active':''}" onclick="tab='${k}';render()">${n}</button>`).join('')}
     </div>
-    ${rows.length?`<div class="tablewrap"><table>
+    ${rows.length?`<div class="tablewrap"><table class="cards">
       <thead><tr><th>${t('what')}</th><th>${t('customer')}</th><th>${t('date')}</th><th>${t('amount')}</th><th>${t('type')}</th><th></th></tr></thead>
       <tbody>${rows.slice(0,80).map(m=>{
-        const total=m.kind==='receipt'?m.qty*m.cost:m.qty*m.price;
+        const total=(m.kind==='receipt'||m.kind==='transfer_out'||m.kind==='transfer_in')?m.qty*m.cost:m.qty*m.price;
         const debt=m.kind==='sale'?Math.max(0,total-(m.paid||0)):0;
         const open=isOpeningDebt(m);
         return`<tr>
-          <td><b>${esc(open?openingNote(m.note)||t('opening_debt'):(m.name||m.note))}</b>${debt?`<div style="color:var(--danger);font-size:12px">${t('debt')} ${cash(debt)}</div>`:''}</td>
-          <td>${esc(m.customer_name||m.supplier_name||'—')}</td>
-          <td>${m.date}</td>
-          <td>${cash(total)}</td>
-          <td><span class="${kindPill(m.kind)}">${kindLabel(m.kind,m)}</span></td>
+          <td class="card-head"><b>${esc(open?openingNote(m.note)||t('opening_debt'):(m.name||m.note))}</b>${debt?`<div style="color:var(--danger);font-size:12px">${t('debt')} ${cash(debt)}</div>`:''}</td>
+          <td data-label="${t('customer')}">${esc(m.customer_name||m.supplier_name||(m.kind==='transfer_out'||m.kind==='transfer_in'?m.note:'')||'—')}</td>
+          <td data-label="${t('date')}">${m.date}${m.doc_no?`<div style="color:var(--muted);font-size:11.5px">${esc(m.doc_no)}</div>`:''}</td>
+          <td data-label="${t('amount')}"><b>${cash(total)}</b></td>
+          <td data-label="${t('type')}"><span class="${kindPill(m.kind)}">${kindLabel(m.kind,m)}</span></td>
           <td class="acts">
-            ${!open&&(m.kind==='sale'||m.kind==='return')?`<button class="outline" onclick="printReceipt(${m.id})">${t('print')}</button>`:''}
+            ${!open&&!m.pending&&(m.kind==='sale'||m.kind==='return')?`<button class="outline" onclick="printReceipt(${m.id})">${t('print')}</button>`:''}
             ${!open&&m.kind==='sale'&&m.batch?`<button class="outline" onclick="openPartialReturn('${String(m.batch).replace(/'/g,'')}')">${t('return_from_check')}</button>`:''}
             ${!open&&m.kind==='sale'?`<button class="outline" onclick='openReturn(${JSON.stringify({id:m.product_id,price:m.price,name:m.name,customer_id:m.customer_id||''})})'>${t('return')}</button>`:''}
+            ${m.pending?`<span class="pill warn">⏳ ${t('pending_sync')}</span>`:''}
+            ${isDirectorUser()&&!open&&!m.pending?`<button class="danger del-btn" title="${t('delete_op')}" onclick="deleteMovement(${m.id})">${ic('trash')}</button>`:''}
           </td>
         </tr>`}).join('')}</tbody>
     </table></div>`:`<div class="empty"><p>${t('no_ops')}</p></div>`}
@@ -1995,28 +2166,34 @@ function settingsPage(){
     ${can('shops')&&modeHas('shops')?`<div style="margin-top:28px;padding-top:20px;border-top:1px solid var(--line)">
       <h2 style="margin:0 0 8px;font-family:var(--display);font-size:18px">${t('branches')}</h2>
       <div class="acts" style="margin-bottom:12px"><button class="primary" type="button" onclick="openBranch()">${t('add_branch')}</button></div>
-      ${(state.shops||[]).length?`<div class="tablewrap"><table><thead><tr><th>${t('shop')}</th><th></th></tr></thead>
+      <p style="margin:0 0 12px;color:var(--muted);font-size:13px">${t('wh_settings_hint')}</p>
+      ${(state.shops||[]).length?`<div class="tablewrap"><table><thead><tr><th>${t('shop')}</th><th>${t('shop_type')}</th><th></th></tr></thead>
       <tbody>${state.shops.map(s=>`<tr>
-        <td><b>${esc(s.name)}</b>${s.main?' · main':''}${Number(s.id)===Number(state.user.active_shop_id)?' · ✓':''}</td>
+        <td><b>${esc(s.name)}</b>${s.main?` <span class="pill gray">${t('main_shop')}</span>`:''}${Number(s.id)===Number(state.user.active_shop_id)?' <span class="pill">✓</span>':''}</td>
+        <td><select style="width:auto;min-height:34px;padding:5px 30px 5px 10px;font-size:13px" onchange="setShopType(${s.id},this.value)" ${isDirectorUser()?'':'disabled'}>
+          <option value="shop" ${s.type!=='warehouse'?'selected':''}>${t('type_shop')}</option>
+          <option value="warehouse" ${s.type==='warehouse'?'selected':''}>${t('type_warehouse')}</option>
+        </select></td>
         <td class="acts">
           ${Number(s.id)!==Number(state.user.active_shop_id)?`<button class="outline" onclick="switchShop(${s.id})">${t('switch_shop')}</button>`:''}
           ${!s.main?`<button class="danger" onclick="deleteBranch(${s.id})">${t('hide')}</button>`:''}
         </td>
       </tr>`).join('')}</tbody></table></div>`:''}
     </div>`:''}
-    ${can('staff')?`<div style="margin-top:28px;padding-top:20px;border-top:1px solid var(--line)">
+    ${isDirectorUser()?`<div style="margin-top:28px;padding-top:20px;border-top:1px solid var(--line)">
       <h2 style="margin:0 0 8px;font-family:var(--display);font-size:18px">${t('staff')}</h2>
       <p style="margin:0 0 12px;padding:10px 12px;border-radius:12px;background:var(--mint);color:var(--forest);font-size:13px;line-height:1.4">${t('staff_same_server')}: <b>${esc(apiHostLabel()||'—')}</b></p>
+      <p style="margin:0 0 12px;color:var(--muted);font-size:13px">${t('staff_director_hint')}</p>
       <div class="acts" style="margin-bottom:12px"><button class="primary" type="button" onclick="openStaff()">${t('add_staff')}</button></div>
-      ${(state.staff||[]).length?`<div class="tablewrap"><table><thead><tr><th>${t('name')}</th><th>${t('phone')}</th><th>${t('role')}</th>${isCompany()?`<th>${t('permissions')}</th>`:''}<th></th></tr></thead>
+      ${(state.staff||[]).length?`<div class="tablewrap"><table><thead><tr><th>${t('name')}</th><th>${t('phone')}</th><th>${t('role')}</th><th>${t('permissions')}</th><th></th></tr></thead>
       <tbody>${state.staff.map(st=>`<tr>
         <td><b>${esc(st.name)}</b>${st.has_pin?'':` · <span style="color:var(--danger);font-size:12px">${t('pin_not_set_short')}</span>`}</td>
         <td>${esc(st.phone||st.login||st.email||'')}</td>
         <td>${st.role==='cashier'?t('role_cashier'):t('role_admin')}</td>
-        ${isCompany()?`<td style="font-size:11px;color:var(--muted)">${esc((st.permissions||[]).slice(0,6).join(', '))}${(st.permissions||[]).length>6?'…':''}</td>`:''}
+        <td style="font-size:11px;color:var(--muted)">${st.id===state.user.id?t('role_director'):esc((st.permissions||[]).slice(0,6).map(p=>t('perm_'+p)||p).join(', '))}${(st.permissions||[]).length>6?'…':''}</td>
         <td class="acts">
-          <button class="outline" onclick="editStaff(${st.id})">${t('edit')}</button>
-          ${st.id!==undefined&&st.id!==state.user.id&&st.role==='cashier'?`<button class="danger" onclick="deleteStaff(${st.id})">${t('hide')}</button>`:''}
+          ${st.id!==state.user.id?`<button class="outline" onclick="editStaff(${st.id})">${t('edit')}</button>`:''}
+          ${st.id!==undefined&&st.id!==state.user.id?`<button class="danger" onclick="deleteStaff(${st.id})">${t('hide')}</button>`:''}
         </td>
       </tr>`).join('')}</tbody></table></div>`:`<p style="color:var(--muted);font-size:13px">${t('staff')}</p>`}
     </div>`:''}
@@ -2029,6 +2206,13 @@ function settingsPage(){
         ${can('backup')?`<button class="outline" type="button" onclick="sendTelegramBackup()">${t('telegram_send')}</button>
         <label class="outline" style="display:inline-flex;align-items:center;cursor:pointer;margin:0">${t('restore')}<input id="restoreFile" type="file" accept=".json,application/json" hidden></label>`:''}
       </div>
+    </div>
+    <div class="settings-foot pc-only">
+      <div>
+        <b>${t('settings_foot_title')}</b>
+        <p>${t('settings_foot_desc')}</p>
+      </div>
+      <a class="gold settings-foot-dl" href="/download" target="_blank" rel="noopener">${t('download_page')}</a>
     </div>
   </div></div>`;
 }
@@ -2276,8 +2460,8 @@ function openingDebtPanel(kind){
           <td><b>${cash(amt)}</b></td>
           <td>${esc(note||'—')}</td>
           <td class="acts">
-            ${isAdminUser()?`<button class="outline" onclick='editOpeningDebt(${JSON.stringify(payload)})'>${t('edit')}</button>
-            <button class="danger" onclick="deleteOpeningDebt('${kind}',${m.id})">${t('delete')}</button>`:`<span style="color:var(--muted);font-size:12px">${t('admin_only_short')}</span>`}
+            ${isDirectorUser()?`<button class="outline" onclick='editOpeningDebt(${JSON.stringify(payload)})'>${t('edit')}</button>
+            <button class="danger" onclick="deleteOpeningDebt('${kind}',${m.id})">${t('delete')}</button>`:`<span style="color:var(--muted);font-size:12px">${t('director_only_short')}</span>`}
           </td>
         </tr>`;
       }).join('')}</tbody>
@@ -2317,6 +2501,7 @@ function editOpeningDebt(row){
   );
 }
 async function deleteOpeningDebt(kind,id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
   if(!confirm(t('opening_debt_del_q')))return;
   try{
     await api(kind==='supplier'?'supplier/opening-debt/delete':'customer/opening-debt/delete',{id});
@@ -2437,7 +2622,7 @@ function suppliersPage(s){
           <button class="outline" onclick="openSupplierOpeningDebt(${c.id})">${t('opening_debt_supplier')}</button>
           ${c.debt?`<button class="gold" onclick="openSupplierPayment(${c.id})">${t('payment')}</button>`:''}
           <button class="outline" onclick='openSupplier(${JSON.stringify({id:c.id,name:c.name,phone:c.phone,note:c.note})})'>${t('edit')}</button>
-          <button class="danger" onclick="archiveSupplier(${c.id})">${t('hide')}</button>
+          ${isDirectorUser()?`<button class="danger" onclick="archiveSupplier(${c.id})">${t('hide')}</button>`:''}
         </td>
       </tr>`).join('')}</tbody>
     </table></div>`:`<div class="empty"><h3>${t('no_suppliers')}</h3><button class="primary" onclick="openSupplier()">${t('plus_add')}</button></div>`}
@@ -2500,6 +2685,7 @@ function openSupplierPayment(supplierId){
   };
 }
 async function archiveSupplier(id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
   if(!confirm(t('hide_q')))return;
   try{await api('supplier/archive',{id});await load();toast(t('saved'))}catch(e){toast(e.message)}
 }
@@ -2568,7 +2754,9 @@ async function switchShop(id){
 }
 function openBranch(){
   showModal(t('add_branch'),
-    field(t('shop_name'),'name','text','',true),
+    field(t('shop_name'),'name','text','',true)
+    +`<label class="wide">${t('shop_type')}<select name="type"><option value="shop">${t('type_shop')}</option><option value="warehouse">${t('type_warehouse')}</option></select></label>
+      <p class="wide hint" style="margin-top:0">${t('wh_settings_hint')}</p>`,
     async b=>{
       const r=await api('shops',b);
       toast(t('saved'));
@@ -2577,6 +2765,7 @@ function openBranch(){
   );
 }
 async function deleteBranch(id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
   if(!confirm(t('hide_q')))return;
   try{await api('shops/delete',{id});await load();toast(t('saved'))}catch(e){toast(e.message)}
 }
@@ -2705,6 +2894,85 @@ function openRecon(){
     }
   );
 }
+function showFailedOps(){
+  const f=readFailed();
+  const d=document.querySelector('#modal');
+  d.innerHTML=`<h2>${t('sync_failed',{n:f.length})}</h2>
+    <p style="margin:0 0 12px;color:var(--muted);font-size:13px">${t('sync_failed_hint')}</p>
+    <div style="display:grid;gap:8px;max-height:50vh;overflow:auto">${f.slice().reverse().map(o=>`<div class="row" style="flex-direction:column;gap:4px">
+      <b>${esc(o.path)} · ${esc((o.body&&o.body.date)||'')}</b>
+      <span class="meta">${esc(o.body&&Array.isArray(o.body.items)?o.body.items.map(i=>((state.products.find(p=>p.id===Number(i.product))||{}).name||'#'+i.product)+' × '+i.qty).join(', '):(o.body&&(o.body.note||o.body.kind))||'')}</span>
+      <span style="color:var(--danger);font-size:12.5px;font-weight:700">${esc(o.error||'')}</span>
+    </div>`).join('')}</div>
+    <div class="dialogbuttons"><button class="outline" onclick="document.querySelector('#modal').close()">${t('cancel')}</button>
+    <button class="danger" onclick="writeFailed([]);document.querySelector('#modal').close();render()">${t('clear')}</button></div>`;
+  d.showModal();
+}
+window.showFailedOps=showFailedOps;window.writeFailed=writeFailed;window.syncNow=syncNow;
+async function setShopType(id,type){
+  try{await api('shops/type',{id:Number(id),type});await load();toast(t('saved'))}catch(e){toast(e.message)}
+}
+window.setShopType=setShopType;
+async function deleteMovement(id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
+  const m=(state.movements||[]).find(x=>x.id===id);
+  if(!m)return;
+  const what=`${kindLabel(m.kind,m)} · ${m.name||m.note||''} · ${m.qty} · ${m.date}${m.doc_no?' · '+m.doc_no:''}`;
+  const extraNote=(m.kind==='transfer_out'||m.kind==='transfer_in')?'\n'+t('delete_transfer_note'):(m.kind==='sale'&&m.batch)?'\n'+t('delete_sale_note'):'';
+  if(!confirm(t('delete_op_q')+'\n\n'+what+extraNote))return;
+  try{const r=await api('movement/delete',{id});await load();toast(t('deleted_ok',{n:r.deleted||1}))}catch(e){toast(e.message)}
+}
+window.deleteMovement=deleteMovement;
+async function deletePayment(id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
+  if(!confirm(t('delete_op_q')))return;
+  try{await api('payment/delete',{id});await load();toast(t('deleted_ok',{n:1}))}catch(e){toast(e.message)}
+}
+window.deletePayment=deletePayment;
+function sendLineHtml(i){
+  const opts=state.products.filter(p=>p.stock>0).map(p=>`<option value="${p.id}">${esc(p.name)} · ${p.stock} ${unitLabel(p.unit)}</option>`).join('');
+  return `<div class="send-line" data-i="${i}">
+    <select name="product_${i}" required><option value="">${t('product')}…</option>${opts}</select>
+    <input name="qty_${i}" type="number" min="1" step="1" inputmode="numeric" placeholder="${t('qty')}" required>
+    <button type="button" class="icon-btn" onclick="this.closest('.send-line').remove()" title="${t('delete')}">${ic('x')}</button>
+  </div>`;
+}
+let sendLineSeq=0;
+function addSendLine(){
+  const box=document.querySelector('#sendLines');if(!box)return;
+  box.insertAdjacentHTML('beforeend',sendLineHtml(++sendLineSeq));
+}
+window.addSendLine=addSendLine;
+function openWarehouseSend(){
+  const targets=(state.shops||[]).filter(x=>Number(x.id)!==Number(state.user.active_shop_id));
+  if(!targets.length){toast(t('wh_no_shops'));return}
+  if(!state.products.some(p=>p.stock>0)){toast(t('wh_empty'));return}
+  sendLineSeq=0;
+  showModal(t(isWarehouse()?'wh_send':'wh_send_other'),
+    `<label class="wide">${t('wh_target')}<select name="to" required>${targets.map(x=>`<option value="${x.id}">${x.type==='warehouse'?t('type_warehouse')+' · ':''}${esc(x.name)}</option>`).join('')}</select></label>
+     <div class="wide"><div style="font-size:12.5px;font-weight:700;color:var(--ink-2);margin-bottom:6px">${t('wh_items')}</div>
+       <div class="send-lines" id="sendLines">${sendLineHtml(0)}</div>
+       <button type="button" class="outline" onclick="addSendLine()" style="margin-bottom:12px">${ic('plus')} ${t('wh_add_line')}</button>
+     </div>
+     ${field(t('note'),'note','text','',true,'')}
+     <p class="wide hint" style="margin-top:0">${t('wh_send_hint')}</p>`,
+    async b=>{
+      const items=[];
+      for(const k of Object.keys(b)){
+        const mm=k.match(/^product_(\d+)$/);if(!mm||!b[k])continue;
+        const q=Number(b['qty_'+mm[1]]);
+        if(!q)continue;
+        const ex=items.find(x=>x.product===Number(b[k]));
+        if(ex)ex.qty+=q;else items.push({product:Number(b[k]),qty:q});
+      }
+      if(!items.length)throw Error(t('cart_empty'));
+      const r=await api('warehouse/send',{to:Number(b.to),items,note:b.note||''});
+      setTimeout(()=>toast(t('wh_sent',{doc:r.doc_no,n:r.units,to:r.to})),300);
+      return r;
+    }
+  );
+}
+window.openWarehouseSend=openWarehouseSend;
 function openTransfer(){
   if(!state.products.length){toast(t('add_products_first'));return}
   showModal(t('transfer'),
@@ -2716,13 +2984,14 @@ function openTransfer(){
   );
 }
 function openStaff(){
+  if(!isDirectorUser()){toast(t('director_only'));return}
   showModal(t('add_staff'),
     field(t('name'),'name','text','',true)
     +`<label class="wide">${t('phone')}<input name="phone" type="tel" inputmode="numeric" required placeholder="900111222" maxlength="20" autocomplete="tel"></label>`
     +`<label>${t('role')}<select name="role"><option value="cashier">${t('role_cashier')}</option><option value="admin">${t('role_admin')}</option></select></label>`
     +`<label class="wide">${t('app_pin')}<span class="pin-wrap"><input name="pin" id="staffPin" type="password" inputmode="numeric" pattern="[0-9]{4,8}" minlength="4" maxlength="8" required placeholder="${t('pin_hint')}" autocomplete="new-password"><button type="button" class="pin-eye" id="staffPinEye">${t('show_pin')}</button></span></label>`
     +`<p class="wide" style="margin:0;color:var(--muted);font-size:13px">${t('staff_give_hint')}<br><b>${t('staff_same_server')}: ${esc(apiHostLabel())}</b></p>`
-    +(isCompany()?`<div class="wide"><b>${t('permissions')}</b>${permChecksHtml(['kassa','shift'])}</div>`:''),
+    +`<div class="wide"><b>${t('permissions')}</b>${permChecksHtml(['kassa','shift'])}</div>`,
     b=>{
       const perr=phoneErrorFor(b.phone);
       b.phone=sanitizePhoneDigits(b.phone).phone;
@@ -2730,25 +2999,27 @@ function openStaff(){
       if(perr)throw Error(perr);
       if(b.phone.length!==9)throw Error(t('need_phone'));
       if(!/^\d{4,8}$/.test(b.pin))throw Error(t('bad_pin')||t('pin_hint'));
-      if(isCompany())b.permissions=readPermsFromBody(b);
-      else b.permissions=b.role==='admin'?PERM_KEYS.filter(p=>!COMPANY_ONLY.has(p)):['kassa','shift'];
+      b.permissions=readPermsFromBody(b);
+      if(!b.permissions.length)b.permissions=['kassa','shift'];
       return api('staff',b);
     }
   );
   wirePinEye(document.querySelector('#staffPin'), document.querySelector('#staffPinEye'));
 }
 function editStaff(id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
   const st=(state.staff||[]).find(x=>x.id===id);if(!st){toast(t('not_found'));return}
+  if(st.id===state.user.id){toast(t('director_only'));return}
   showModal(t('edit_staff'),
     field(t('name'),'name','text',st.name,true)
     +`<label>${t('role')}<select name="role"><option value="cashier" ${st.role==='cashier'?'selected':''}>${t('role_cashier')}</option><option value="admin" ${st.role==='admin'?'selected':''}>${t('role_admin')}</option></select></label>`
     +field(t('pin'),'pin','password','',!st.has_pin,'inputmode="numeric" pattern="\\d{4,8}" minlength="4" maxlength="8"'+(st.has_pin?'':' required'))
     +`<p class="wide" style="margin:0;color:var(--muted);font-size:13px">${st.has_pin?t('staff_pin_change'):t('staff_pin_hint')}</p>`
-    +(isCompany()?`<div class="wide"><b>${t('permissions')}</b>${permChecksHtml(st.permissions||[])}</div>`:''),
+    +`<div class="wide"><b>${t('permissions')}</b>${permChecksHtml(st.permissions||['kassa','shift'])}</div>`,
     b=>{
       b.id=id;
-      if(isCompany())b.permissions=readPermsFromBody(b);
-      else b.permissions=b.role==='admin'?PERM_KEYS.filter(p=>!COMPANY_ONLY.has(p)):['kassa','shift'];
+      b.permissions=readPermsFromBody(b);
+      if(!b.permissions.length)b.permissions=['kassa','shift'];
       if(!b.pin)delete b.pin;
       return api('staff/update',b);
     }
@@ -2786,6 +3057,7 @@ function openQuickBuy(){
   );
 }
 async function deleteStaff(id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
   if(!confirm(t('hide_q')))return;
   try{await api('staff/delete',{id});await load();toast(t('saved'))}catch(e){toast(e.message)}
 }
@@ -2853,8 +3125,16 @@ function startVoiceSearch(){
   run();
 }
 
-async function archiveProduct(id){if(!confirm(t('hide_q')))return;try{await api('product/archive',{id});await load();toast(t('product_hidden'))}catch(e){toast(e.message)}}
-async function archiveCustomer(id){if(!confirm(t('hide_q')))return;try{await api('customer/archive',{id});await load();toast(t('customer_hidden'))}catch(e){toast(e.message)}}
+async function archiveProduct(id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
+  if(!confirm(t('hide_q')))return;
+  try{await api('product/archive',{id});await load();toast(t('product_hidden'))}catch(e){toast(e.message)}
+}
+async function archiveCustomer(id){
+  if(!isDirectorUser()){toast(t('director_only'));return}
+  if(!confirm(t('hide_q')))return;
+  try{await api('customer/archive',{id});await load();toast(t('customer_hidden'))}catch(e){toast(e.message)}
+}
 async function saveSettings(e){
   e.preventDefault();
   try{
@@ -2909,8 +3189,8 @@ async function logout(){
   needWelcome=true;cart={};cartPrices={};auth();
 }
 window.logout=logout;
-async function downloadBackup(){try{const r=await fetch(apiUrl('backup/export'),{credentials:'include'});if(!r.ok)throw Error((await r.json()).error);const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='savdo-backup-'+state.today+'.json';a.click();toast(t('json_ok'))}catch(e){toast(e.message)}}
-async function downloadDbFile(){try{const r=await fetch(apiUrl('backup/file'),{credentials:'include'});if(!r.ok)throw Error((await r.json()).error);const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='savdo-'+state.today+'.sqlite';a.click();toast(t('sqlite_ok'))}catch(e){toast(e.message)}}
+async function downloadBackup(){try{const r=await fetch(apiUrl('backup/export'),{credentials:'include',headers:apiHeaders()});if(!r.ok)throw Error((await r.json()).error);const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='savdo-backup-'+state.today+'.json';a.click();toast(t('json_ok'))}catch(e){toast(e.message)}}
+async function downloadDbFile(){try{const r=await fetch(apiUrl('backup/file'),{credentials:'include',headers:apiHeaders()});if(!r.ok)throw Error((await r.json()).error);const a=document.createElement('a');a.href=URL.createObjectURL(await r.blob());a.download='savdo-'+state.today+'.sqlite';a.click();toast(t('sqlite_ok'))}catch(e){toast(e.message)}}
 async function restoreBackup(e){
   const file=e.target.files?.[0];if(!file)return;
   if(!confirm(t('restore_q'))){e.target.value='';return}

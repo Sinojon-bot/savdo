@@ -9,9 +9,26 @@ import net from 'node:net';
 import {clientBundle, normalizeLang, te} from './i18n.mjs';
 import {
   backupStatus,
+  cloudState,
+  dumpFullDb,
   pullCloudBackup,
-  pushCloudBackup
+  pushCloudBackup,
+  restoreFullDb
 } from './cloud-backup.mjs';
+import {
+  allBackupDirs,
+  copyDbBundle,
+  desktopBoxDir,
+  fortifyMirrors,
+  guardStatus,
+  hostLabel,
+  isEphemeralHost,
+  listSqliteCandidates,
+  oneDriveBoxDir,
+  primaryDataDir,
+  projectDataDir,
+  safeboxDir
+} from './db-guard.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 function reqLang(req) {
@@ -20,16 +37,38 @@ function reqLang(req) {
 function E(req, key, vars) {
   return Error(te(reqLang(req), key, vars));
 }
-// Prefer persistent disk when mounted (Render Disk → /var/data).
-const dataDir = (() => {
-  const fromEnv = String(process.env.SAVDO_DATA_DIR || '').trim();
-  if (fromEnv) return fromEnv;
-  if (existsSync('/var/data')) return '/var/data';
-  return path.join(root, 'data');
-})();
-const dbPath = path.join(dataDir, 'savdo.sqlite');
+const legacyDataDir = projectDataDir(root);
+const dataDir = primaryDataDir(root);
+const boxDir = safeboxDir();
+const deskDir = desktopBoxDir();
+const odDir = oneDriveBoxDir();
 mkdirSync(dataDir, {recursive: true});
+const dbPath = path.join(dataDir, 'savdo.sqlite');
+// Seed primary from any known older copy — never overwrite a real primary.
+if (!existsSync(dbPath) || (() => { try { return readFileSync(dbPath).length < 100; } catch { return true; } })()) {
+  const seeds = listSqliteCandidates([legacyDataDir, boxDir, deskDir, odDir, dataDir])
+    .filter(p => p.endsWith('.sqlite') && path.resolve(p) !== path.resolve(dbPath));
+  for (const src of seeds) {
+    if (copyDbBundle(src, dbPath, {overwrite: false})) {
+      console.log('DB seeded from:', src, '→', dataDir);
+      break;
+    }
+  }
+}
+for (const name of ['savdo-full-backup.json', 'remote-url.txt']) {
+  for (const dir of [legacyDataDir, boxDir, deskDir, odDir]) {
+    if (!dir) continue;
+    const src = path.join(dir, name);
+    const dst = path.join(dataDir, name);
+    if (existsSync(src) && !existsSync(dst)) {
+      try { copyFileSync(src, dst); } catch {}
+    }
+  }
+}
 const db = new DatabaseSync(dbPath);
+try {
+  db.exec('PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=8000;');
+} catch {}
 
 db.exec(`PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS users(
@@ -148,6 +187,7 @@ for (const sql of [
   'ALTER TABLE users ADD COLUMN fiscal_reg TEXT NOT NULL DEFAULT \'\'',
   'ALTER TABLE users ADD COLUMN fiscal_serial TEXT NOT NULL DEFAULT \'\'',
   'ALTER TABLE users ADD COLUMN fiscal_seq INTEGER NOT NULL DEFAULT 0',
+  'ALTER TABLE users ADD COLUMN shop_type TEXT NOT NULL DEFAULT \'shop\'',
   'ALTER TABLE users ADD COLUMN hub_url TEXT NOT NULL DEFAULT \'\'',
   'ALTER TABLE users ADD COLUMN hub_token TEXT NOT NULL DEFAULT \'\'',
   'ALTER TABLE users ADD COLUMN biz_mode TEXT NOT NULL DEFAULT \'\'',
@@ -270,17 +310,166 @@ function accountCount() {
 
 let cloudBackupTimer = null;
 let cloudBackupBusy = false;
+let localFortifyTimer = null;
+
+function dbLiveStats() {
+  try {
+    return {
+      accounts: accountCount(),
+      products: Number(one('SELECT COUNT(*) AS c FROM products')?.c || 0),
+      customers: Number(one('SELECT COUNT(*) AS c FROM customers')?.c || 0),
+      movements: Number(one('SELECT COUNT(*) AS c FROM movements')?.c || 0)
+    };
+  } catch {
+    return {accounts: accountCount(), products: 0, customers: 0, movements: 0};
+  }
+}
+
+function fortifyNow() {
+  if (accountCount() < 1) return null;
+  return fortifyMirrors({
+    dbPath,
+    dataDir,
+    projectDir: legacyDataDir,
+    dumpJson: () => dumpFullDb(all),
+    stats: dbLiveStats(),
+    checkpoint: () => {
+      try { db.exec('PRAGMA wal_checkpoint(PASSIVE)'); } catch {}
+    }
+  });
+}
+
+function runIntegrityCheck() {
+  try {
+    const rows = all('PRAGMA integrity_check');
+    const ok = rows.length === 1 && String(rows[0]?.integrity_check || rows[0]?.['integrity_check'] || Object.values(rows[0] || {})[0]) === 'ok';
+    if (!ok) console.warn('DB integrity_check:', rows);
+    return ok;
+  } catch (e) {
+    console.warn('integrity_check failed:', e.message || e);
+    return false;
+  }
+}
+
+function tryRestoreFromSqliteMirror() {
+  if (accountCount() > 0) return false;
+  const dirs = allBackupDirs(dataDir, legacyDataDir);
+  const candidates = listSqliteCandidates(dirs)
+    .filter(p => p.endsWith('.sqlite') && path.resolve(p) !== path.resolve(dbPath));
+  for (const src of candidates) {
+    if (!existsSync(src)) continue;
+    try {
+      if (accountCount() > 0) return false;
+      let srcSize = 0;
+      try { srcSize = readFileSync(src).length; } catch { continue; }
+      if (srcSize < 100) continue;
+      const abs = path.resolve(src).replace(/\\/g, '/').replace(/'/g, "''");
+      db.exec(`ATTACH DATABASE '${abs}' AS recover`);
+      const n = one(`SELECT COUNT(*) AS c FROM recover.users WHERE IFNULL(role,'')!='branch'`)?.c || 0;
+      if (!(Number(n) > 0)) {
+        db.exec('DETACH DATABASE recover');
+        continue;
+      }
+      db.exec('PRAGMA foreign_keys=OFF');
+      const tables = [
+        'users','products','customers','suppliers','shifts','movements','payments',
+        'supplier_payments','cash_moves','journal_entries','branch_snapshots','audit_log','sync_ops','sessions'
+      ];
+      for (const t of tables) {
+        try {
+          const liveCols = all(`PRAGMA table_info(${t})`).map(c => c.name);
+          const recCols = all(`PRAGMA recover.table_info(${t})`).map(c => c.name);
+          const cols = liveCols.filter(c => recCols.includes(c));
+          if (!cols.length) continue;
+          run(`DELETE FROM ${t}`);
+          run(`INSERT INTO ${t}(${cols.join(',')}) SELECT ${cols.join(',')} FROM recover.${t}`);
+        } catch {}
+      }
+      db.exec('PRAGMA foreign_keys=ON');
+      db.exec('DETACH DATABASE recover');
+      if (accountCount() > 0) {
+        console.log('DB restored from mirror:', src);
+        return true;
+      }
+    } catch (e) {
+      try { db.exec('DETACH DATABASE recover'); } catch {}
+      console.warn('Mirror restore failed:', src, e.message || e);
+    }
+  }
+  for (const dir of dirs) {
+    const p = path.join(dir, 'savdo-full-backup.json');
+    if (!existsSync(p)) continue;
+    try {
+      const payload = JSON.parse(readFileSync(p, 'utf8'));
+      if (restoreFullDb(payload, {run, tx, all, one, liveCount: () => accountCount(), force: false})) {
+        console.log('DB restored from JSON:', p);
+        return true;
+      }
+    } catch (e) {
+      console.warn('JSON restore failed:', p, e.message || e);
+    }
+  }
+  return false;
+}
+
 function scheduleCloudBackup(reason = '') {
   if (cloudBackupTimer) clearTimeout(cloudBackupTimer);
+  if (localFortifyTimer) clearTimeout(localFortifyTimer);
+  // Instant local copies on every write (next tick)
+  localFortifyTimer = setTimeout(() => {
+    try { fortifyNow(); } catch (e) { console.warn('fortify:', e.message || e); }
+  }, 200);
   cloudBackupTimer = setTimeout(() => {
     persistCloudBackup(reason).catch(e => console.warn('cloud backup:', e.message || e));
-  }, 8000);
+  }, 2500);
 }
+// SAFE MODE: DB is empty but a cloud backup exists and could not be restored.
+// While on, nothing is uploaded and no new shop can register, so the last good
+// backup can never be overwritten by an empty/new database.
+let cloudSafeMode = null;
+let safeModeTimer = null;
+async function tryCloudRestore() {
+  try {
+    const r = await pullCloudBackup({run, tx, all, one, dataDir, liveCount: () => accountCount()});
+    if (r?.ok) {
+      console.log('Cloud restore OK from', r.source, '· accounts=' + accountCount());
+      cloudSafeMode = null;
+    } else if (r?.error) {
+      cloudSafeMode = r.reason || 'cloud_restore_failed';
+      console.warn('!!! SAFE MODE — cloud backup exists but restore failed:', cloudSafeMode);
+    } else {
+      console.log('Cloud restore skipped:', r?.reason || r);
+    }
+  } catch (e) {
+    cloudSafeMode = e.message || String(e);
+    console.warn('!!! SAFE MODE — cloud restore failed:', cloudSafeMode);
+  }
+  if (accountCount() > 0) {
+    cloudSafeMode = null;
+    fortifyNow();
+  }
+  if (cloudSafeMode && !safeModeTimer) {
+    // Keep retrying (e.g. after the token is fixed and the service restarts,
+    // or a temporary GitHub/network error clears).
+    safeModeTimer = setInterval(async () => {
+      if (!cloudSafeMode || accountCount() > 0) {
+        clearInterval(safeModeTimer);
+        safeModeTimer = null;
+        cloudSafeMode = null;
+        return;
+      }
+      await tryCloudRestore();
+    }, 2 * 60 * 1000);
+  }
+}
+
 async function persistCloudBackup(reason = '') {
   if (cloudBackupBusy) return;
+  if (cloudSafeMode) return;
   if (accountCount() < 1) return;
   cloudBackupBusy = true;
   try {
+    fortifyNow();
     const r = await pushCloudBackup({all, dataDir});
     if (r?.ok) console.log('Cloud backup OK', reason || '', r.bytes, r.at);
     else if (r?.skipped) console.log('Cloud backup skipped:', r.reason);
@@ -289,18 +478,26 @@ async function persistCloudBackup(reason = '') {
   }
 }
 async function bootCloudRestore() {
+  runIntegrityCheck();
   if (accountCount() > 0) {
-    console.log('DB accounts=' + accountCount() + ' · cloud backup ' + (backupStatus().configured ? 'ON' : 'OFF (set SAVDO_BACKUP_TOKEN)'));
+    const r = fortifyNow();
+    console.log('DB ULTRA-SAFE · accounts=' + accountCount());
+    console.log('  primary :', dataDir);
+    if (boxDir) console.log('  safebox :', boxDir);
+    if (deskDir) console.log('  desktop :', deskDir);
+    if (odDir) console.log('  onedrive:', odDir);
+    console.log('  project :', legacyDataDir);
+    console.log('  copies  :', (r?.dirs || []).length, '· sha', r?.sha || '—');
+    console.log('  host    :', hostLabel(), isEphemeralHost() ? '(ephemeral cloud)' : '(local)');
+    console.log('  cloud   :', backupStatus().configured ? 'ON' : 'OFF — set SAVDO_BACKUP_TOKEN on Render');
     return;
   }
-  console.log('DB empty — trying cloud restore…');
-  try {
-    const r = await pullCloudBackup({run, tx, all, one, dataDir});
-    if (r?.ok) console.log('Cloud restore OK from', r.source, '· accounts=' + accountCount());
-    else console.log('Cloud restore skipped:', r?.reason || r);
-  } catch (e) {
-    console.warn('Cloud restore failed:', e.message || e);
+  console.log('DB empty — ULTRA restore: all mirrors → JSON → cloud…');
+  if (tryRestoreFromSqliteMirror()) {
+    fortifyNow();
+    return;
   }
+  await tryCloudRestore();
 }
 
 function hash(p, salt = randomBytes(16).toString('hex')) {
@@ -554,10 +751,17 @@ function parsePerms(u) {
       if (Array.isArray(arr)) list = arr.filter(p => ALL_PERMS.includes(String(p)));
     } catch {}
   }
+  // Never grant these to staff under the director — director-only controls.
+  const DIRECTOR_ONLY = new Set(['settings', 'reports', 'staff', 'audit', 'backup', 'shops']);
   if (role === 'cashier') {
-    // Cashiers never get settings/reports — director only.
     const allowed = (list && list.length ? list : DEFAULT_CASHIER_PERMS)
-      .filter(p => p !== 'settings' && p !== 'reports' && p !== 'staff' && p !== 'audit');
+      .filter(p => !DIRECTOR_ONLY.has(p));
+    return new Set(allowed.length ? allowed : DEFAULT_CASHIER_PERMS);
+  }
+  // Admin staff (owner_id set): custom list, but never staff/settings management.
+  if (Number(u.owner_id)) {
+    const allowed = (list && list.length ? list : DEFAULT_CASHIER_PERMS.concat(['stock', 'customers']))
+      .filter(p => !DIRECTOR_ONLY.has(p));
     return new Set(allowed.length ? allowed : DEFAULT_CASHIER_PERMS);
   }
   return new Set(list && list.length ? list : ALL_PERMS);
@@ -575,15 +779,18 @@ function requirePerm(u, perm, lang) {
     throw e;
   }
 }
-function normalizePermsInput(role, perms) {
+function normalizePermsInput(role, perms, {owner = false} = {}) {
+  // Shop owner keeps full access (empty permissions = all).
+  if (owner) return '';
   let list = [];
   if (Array.isArray(perms)) list = perms.map(String);
   else if (typeof perms === 'string' && perms.trim()) {
     try { list = JSON.parse(perms); } catch { list = perms.split(/[,\s]+/); }
   }
-  list = (Array.isArray(list) ? list : []).filter(p => ALL_PERMS.includes(p));
-  if (role === 'admin' && !list.length) return '';
-  if (role === 'cashier' && !list.length) list = DEFAULT_CASHIER_PERMS.slice();
+  const blocked = new Set(['settings', 'reports', 'staff', 'audit', 'backup', 'shops']);
+  list = (Array.isArray(list) ? list : [])
+    .filter(p => ALL_PERMS.includes(p) && !blocked.has(p));
+  if (!list.length) list = DEFAULT_CASHIER_PERMS.slice();
   return JSON.stringify([...new Set(list)]);
 }
 function postJournal(shopUserId, date, debit, credit, amount, ref = '', note = '') {
@@ -638,14 +845,15 @@ function accountingSummary(shopUserId, from, to) {
   };
 }
 function listShops(owner) {
-  const main = one('SELECT id, name FROM users WHERE id=?', owner);
+  const main = one('SELECT id, name, shop_type FROM users WHERE id=?', owner);
   const branches = all(
-    `SELECT id, name FROM users WHERE owner_id=? AND role='branch' ORDER BY id`,
+    `SELECT id, name, shop_type FROM users WHERE owner_id=? AND role='branch' ORDER BY id`,
     owner
   );
+  const type = r => (r.shop_type === 'warehouse' ? 'warehouse' : 'shop');
   const out = [];
-  if (main) out.push({id: main.id, name: main.name, main: 1});
-  for (const b of branches) out.push({id: b.id, name: b.name, main: 0});
+  if (main) out.push({id: main.id, name: main.name, main: 1, type: type(main)});
+  for (const b of branches) out.push({id: b.id, name: b.name, main: 0, type: type(b)});
   return out;
 }
 function ensureShopRow(u) {
@@ -989,6 +1197,10 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
       return res.end(readFileSync(path.join(root, 'download.html')));
     }
+    if (url.pathname === '/privacy' || url.pathname === '/privacy.html') {
+      res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
+      return res.end(readFileSync(path.join(root, 'privacy.html')));
+    }
     if (
       url.pathname === '/Savdo-download.zip' ||
       url.pathname === '/savdo-download.zip' ||
@@ -1004,6 +1216,16 @@ const server = http.createServer(async (req, res) => {
         'Cache-Control': 'no-store'
       });
       return res.end(buf);
+    }
+    if (url.pathname === '/Savdo.apk' || url.pathname === '/savdo.apk') {
+      const apk = path.join(root, 'downloads', 'Savdo.apk');
+      if (!existsSync(apk)) { res.writeHead(404); return res.end('APK not found'); }
+      res.writeHead(200, {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'Content-Disposition': 'attachment; filename="Savdo.apk"',
+        'Cache-Control': 'no-cache'
+      });
+      return res.end(readFileSync(apk));
     }
     if (url.pathname === '/invite' || url.pathname === '/invite.html') {
       res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
@@ -1038,13 +1260,42 @@ const server = http.createServer(async (req, res) => {
     }
     if (url.pathname === '/api/health' && req.method === 'GET') {
       const bs = backupStatus();
+      const gs = guardStatus(dataDir, legacyDataDir);
       return reply(200, {
         ok: true,
         accounts: accountCount(),
+        stats: dbLiveStats(),
         data_dir: dataDir,
+        safebox: boxDir || null,
+        desktop: deskDir || null,
+        onedrive: odDir || null,
+        project_data: legacyDataDir,
+        copies: gs.copies,
+        ephemeral: isEphemeralHost(),
         backup: bs.configured ? 'on' : 'off',
-        backup_repo: bs.repo
+        backup_repo: bs.repo,
+        backup_legacy_repo: bs.legacy_repo,
+        safe_mode: cloudSafeMode,
+        last_backup_at: cloudState.lastPushAt,
+        last_backup_error: cloudState.lastPushError,
+        last_restore: cloudState.lastPullResult,
+        last_restore_error: cloudState.lastPullError,
+        db_guard: 'ultra'
       });
+    }
+    if (url.pathname === '/api/db/fortify' && req.method === 'POST') {
+      const token = readSessionToken(req);
+      const u = token
+        ? one(
+            'SELECT u.* FROM users u JOIN sessions s ON u.id=s.user_id WHERE s.token=? AND s.expires>?',
+            token,
+            Date.now()
+          )
+        : null;
+      if (!u || !isDirector(u)) return reply(403, {error: te(reqLang(req), 'director_only')});
+      const r = fortifyNow();
+      persistCloudBackup('manual').catch(() => {});
+      return reply(200, {ok: true, guard: r, copies: guardStatus(dataDir, legacyDataDir).copies});
     }
     if (!url.pathname.startsWith('/api/')) return reply(404, {error: te(reqLang(req), 'not_found')});
 
@@ -1090,6 +1341,9 @@ const server = http.createServer(async (req, res) => {
       if (!/^\d{4,8}$/.test(pin)) return reply(400, {error: te(L, 'bad_pin')});
 
       if (url.pathname === '/api/register') {
+        if (cloudSafeMode) {
+          return reply(503, {error: 'Сервер базаро барқарор мекунад. Баъд аз 2–3 дақиқа боз кӯшиш кунед. / Сервер восстанавливает базу, попробуйте через 2–3 минуты.'});
+        }
         if (!String(b.name || '').trim()) return reply(400, {error: te(L, 'need_shop')});
         if (findUserByLoginKeys(loginKeys)) {
           return reply(400, {error: te(L, 'phone_used')});
@@ -1221,7 +1475,7 @@ const server = http.createServer(async (req, res) => {
       const shop = one('SELECT * FROM users WHERE id=?', S) || u;
       maybeAutoBackup(shop);
       maybeTelegramAlerts(shop).catch(() => {});
-      const staff = can(u, 'staff')
+      const staff = isDirector(u)
         ? all(
             `SELECT id, email, name, role, permissions, pin FROM users
              WHERE (id=? OR owner_id=?) AND IFNULL(role,'')!='branch' ORDER BY id`,
@@ -1282,6 +1536,7 @@ const server = http.createServer(async (req, res) => {
           alert_low: Number(shop.alert_low) !== 0 ? 1 : 0,
           alert_expiry: Number(shop.alert_expiry) !== 0 ? 1 : 0,
           active_shop_id: S,
+          shop_type: shop.shop_type === 'warehouse' ? 'warehouse' : 'shop',
           printer_host: shop.printer_host || '',
           printer_port: Number(shop.printer_port) || 9100,
           printer_enabled: Number(shop.printer_enabled) ? 1 : 0,
@@ -1459,11 +1714,18 @@ const server = http.createServer(async (req, res) => {
       '/api/backup/restore': 'backup',
       '/api/sync/push': 'shops',
       '/api/central/ingest': 'shops',
-      '/api/accounting/rebuild': 'accounting'
+      '/api/accounting/rebuild': 'accounting',
+      '/api/warehouse/send': 'stock'
     };
     if (PATH_PERMS[url.pathname]) requirePerm(u, PATH_PERMS[url.pathname], L);
-    // Settings / remote / biz-mode: only shop director may change.
-    if (['/api/settings', '/api/remote-url', '/api/biz-mode'].includes(url.pathname)) {
+    // Settings / remote / biz-mode / staff: only shop director.
+    if (['/api/settings', '/api/remote-url', '/api/biz-mode',
+         '/api/staff', '/api/staff/update', '/api/staff/delete',
+         '/api/shops/delete', '/api/account/delete',
+         '/api/product/archive', '/api/customer/archive', '/api/supplier/archive',
+         '/api/customer/opening-debt/delete', '/api/supplier/opening-debt/delete',
+         '/api/cart/void-last', '/api/backup/restore', '/api/backup/telegram',
+         '/api/movement/delete', '/api/payment/delete', '/api/shops/type'].includes(url.pathname)) {
       requireDirector(u, L);
     }
 
@@ -1754,7 +2016,6 @@ const server = http.createServer(async (req, res) => {
       logAudit(S, u, 'opening-debt-edit', `#${id}`);
       extra = {ok: true};
     } else if (url.pathname === '/api/customer/opening-debt/delete') {
-      if (!isAdmin(u)) throw Error(te(L, 'admin_only_delete'));
       const id = Number(b.id);
       const m = one(
         `SELECT * FROM movements WHERE id=? AND user_id=? AND kind='sale' AND note LIKE '[opening]%' AND product_id IS NULL`,
@@ -1798,7 +2059,6 @@ const server = http.createServer(async (req, res) => {
       logAudit(S, u, 'opening-debt-edit', `sup #${id}`);
       extra = {ok: true};
     } else if (url.pathname === '/api/supplier/opening-debt/delete') {
-      if (!isAdmin(u)) throw Error(te(L, 'admin_only_delete'));
       const id = Number(b.id);
       const m = one(
         `SELECT * FROM movements WHERE id=? AND user_id=? AND kind='receipt' AND note LIKE '[opening]%' AND product_id IS NULL`,
@@ -2134,7 +2394,6 @@ const server = http.createServer(async (req, res) => {
       logAudit(S, u, 'sale', `${created.doc_no || ''} · ${(created.payable / 100).toFixed(2)} · ${created.pay_method || ''}`);
       extra = {ok: true, ...created};
     } else if (url.pathname === '/api/cart/void-last') {
-      if (!isAdmin(u)) throw Error(te(L, 'admin_only_delete'));
       const shop = one('SELECT * FROM users WHERE id=?', S) || u;
       if (shop.void_pin) {
         const pin = String(b.pin || '');
@@ -2406,7 +2665,7 @@ const server = http.createServer(async (req, res) => {
           paid,
           kind === 'return'
             ? String(b.note || 'Return').slice(0, 200)
-            : String(b.note || '').slice(0, 200),
+            : (String(b.note || '').slice(0, 190) + (kind === 'receipt' && Number(b.warehouse) === 2 ? ' · WH2' : '')),
           d,
           docNo,
           shift?.id || null,
@@ -2425,6 +2684,169 @@ const server = http.createServer(async (req, res) => {
         S
       );
       extra = {ok: true, id: created, movement: row};
+    } else if (url.pathname === '/api/shops/type') {
+      const id = Number(b.id);
+      const type = b.type === 'warehouse' ? 'warehouse' : 'shop';
+      const okShop = id === owner || one(
+        `SELECT id FROM users WHERE id=? AND owner_id=? AND role='branch'`, id, owner
+      );
+      if (!okShop) throw Error(te(L, 'no_access'));
+      run('UPDATE users SET shop_type=? WHERE id=?', type, id);
+      logAudit(S, u, 'shop-type', `${id}=${type}`);
+      extra = {ok: true, shops: listShops(owner)};
+    } else if (url.pathname === '/api/warehouse/send') {
+      // Warehouse (or any shop) → another shop of the same company.
+      const toId = Number(b.to);
+      if (!toId || toId === S) throw Error(te(L, 'wh_pick_target'));
+      const target = toId === owner
+        ? one('SELECT * FROM users WHERE id=?', owner)
+        : one(`SELECT * FROM users WHERE id=? AND owner_id=? AND role='branch'`, toId, owner);
+      if (!target) throw Error(te(L, 'no_access'));
+      const from = one('SELECT * FROM users WHERE id=?', S) || u;
+      const items = Array.isArray(b.items) ? b.items.slice(0, 300) : [];
+      if (!items.length) throw Error(te(L, 'cart_empty'));
+      const shopLock = one('SELECT locked_until FROM users WHERE id=?', S) || u;
+      const d = parseDate(u, b.date, L, shopLock.locked_until);
+      const note = String(b.note || '').trim().slice(0, 120);
+      const done = tx(() => {
+        const docNo = nextDocNo(S, 'T');
+        const batch = `T:${owner}:${S}:${Date.now()}:${randomBytes(3).toString('hex')}`;
+        let lines = 0;
+        let units = 0;
+        let value = 0;
+        for (const it of items) {
+          const p = one('SELECT * FROM products WHERE id=? AND user_id=? AND active=1', Number(it.product), S);
+          if (!p) throw Error(te(L, 'product_missing'));
+          const n = qty(it.qty);
+          if (n > (Number(p.stock) || 0)) {
+            throw Error(te(L, 'wh_not_enough', {name: p.name, n: Number(p.stock) || 0}));
+          }
+          // Same product in the target shop: by barcode, else by name+unit.
+          let tp = null;
+          const bc = String(p.barcode || '').trim();
+          if (bc) tp = one('SELECT * FROM products WHERE user_id=? AND active=1 AND barcode=? LIMIT 1', target.id, bc);
+          if (!tp) {
+            tp = one(
+              `SELECT * FROM products WHERE user_id=? AND active=1
+                 AND lower(trim(name))=lower(trim(?)) AND IFNULL(unit,'pcs')=IFNULL(?,'pcs') LIMIT 1`,
+              target.id, p.name, p.unit || 'pcs'
+            );
+          }
+          if (!tp) {
+            const r = run(
+              `INSERT INTO products(user_id,name,category,cost,price,stock,active,image,barcode,unit,promo_price,expiry,stock2,wholesale_price)
+               VALUES(?,?,?,?,?,0,1,?,?,?,?,?,0,?)`,
+              target.id, p.name, p.category, p.cost, p.price, p.image || '', bc, p.unit || 'pcs',
+              Number(p.promo_price) || 0, p.expiry || '', Number(p.wholesale_price) || 0
+            );
+            tp = one('SELECT * FROM products WHERE id=?', Number(r.lastInsertRowid));
+          }
+          const have = (Number(tp.stock) || 0) + (Number(tp.stock2) || 0);
+          const avg = Math.round(((Number(tp.cost) || 0) * have + (Number(p.cost) || 0) * n) / Math.max(1, have + n));
+          run('UPDATE products SET stock=stock-? WHERE id=? AND user_id=?', n, p.id, S);
+          run('UPDATE products SET stock=stock+?, cost=? WHERE id=?', n, avg, tp.id);
+          run(
+            `INSERT INTO movements(user_id,product_id,customer_id,kind,qty,price,cost,paid,note,date,batch,doc_no,shift_id,supplier_id,pay_method)
+             VALUES(?,?,NULL,'transfer_out',?,0,?,0,?,?,?,?,NULL,NULL,'')`,
+            S, p.id, n, p.cost, `→ ${target.name}${note ? ' · ' + note : ''}`, d, batch, docNo
+          );
+          run(
+            `INSERT INTO movements(user_id,product_id,customer_id,kind,qty,price,cost,paid,note,date,batch,doc_no,shift_id,supplier_id,pay_method)
+             VALUES(?,?,NULL,'transfer_in',?,0,?,0,?,?,?,?,NULL,NULL,'')`,
+            target.id, tp.id, n, p.cost, `← ${from.name}${note ? ' · ' + note : ''}`, d, batch, docNo
+          );
+          lines += 1;
+          units += n;
+          value += n * (Number(p.cost) || 0);
+        }
+        return {doc_no: docNo, lines, units, value};
+      });
+      logAudit(S, u, 'warehouse-send', `${done.doc_no} → ${target.name} · ${done.units}`);
+      if (target.id !== S) logAudit(target.id, u, 'warehouse-receive', `${done.doc_no} ← ${from.name} · ${done.units}`);
+      extra = {ok: true, ...done, to: target.name};
+    } else if (url.pathname === '/api/movement/delete') {
+      // Director only (checked above). Deletes the whole document and
+      // puts stock / money back exactly as before it was made.
+      const m = one('SELECT * FROM movements WHERE id=? AND user_id=?', Number(b.id), S);
+      if (!m) throw Error(te(L, 'not_found'));
+      const shopLock = one('SELECT locked_until FROM users WHERE id=?', S) || u;
+      if (shopLock.locked_until && String(m.date) <= String(shopLock.locked_until)) {
+        throw Error(te(L, 'period_locked', {d: shopLock.locked_until}));
+      }
+      const shopIds = listShops(owner).map(x => x.id);
+      const isTransfer = m.kind === 'transfer_out' || m.kind === 'transfer_in';
+      let rows;
+      if (isTransfer && m.batch) {
+        rows = all(
+          `SELECT * FROM movements WHERE batch=? AND kind IN ('transfer_out','transfer_in')
+             AND user_id IN (${shopIds.map(() => '?').join(',')})`,
+          m.batch, ...shopIds
+        );
+      } else if (m.kind === 'sale' && m.batch) {
+        rows = all(`SELECT * FROM movements WHERE user_id=? AND batch=? AND kind='sale'`, S, m.batch);
+      } else {
+        rows = [m];
+      }
+      if (m.kind === 'sale') {
+        const keys = [...new Set(rows.map(r => r.batch).filter(Boolean))];
+        for (const k of keys) {
+          const ret = one(`SELECT id FROM movements WHERE user_id=? AND kind='return' AND note LIKE ?`, S, `%ref:${k}%`);
+          if (ret) throw Error(te(L, 'delete_has_return'));
+        }
+      }
+      const removed = tx(() => {
+        for (const r of rows) {
+          const n = Number(r.qty) || 0;
+          const pid = r.product_id;
+          const p = pid ? one('SELECT * FROM products WHERE id=? AND user_id=?', pid, r.user_id) : null;
+          const wh2 = /WH2/.test(String(r.note || ''));
+          const take = () => {
+            // Remove n units that this document had added.
+            if (!p) return;
+            const s1 = Number(p.stock) || 0;
+            const s2 = Number(p.stock2) || 0;
+            if (wh2 && s2 >= n) { run('UPDATE products SET stock2=stock2-? WHERE id=?', n, p.id); return; }
+            if (s1 >= n) { run('UPDATE products SET stock=stock-? WHERE id=?', n, p.id); return; }
+            if (!wh2 && s2 >= n) { run('UPDATE products SET stock2=stock2-? WHERE id=?', n, p.id); return; }
+            const e = Error(te(L, 'delete_stock_used', {name: p.name, n: s1 + s2}));
+            e.status = 409;
+            throw e;
+          };
+          const give = () => {
+            if (!p) return;
+            if (wh2) run('UPDATE products SET stock2=stock2+? WHERE id=?', n, p.id);
+            else run('UPDATE products SET stock=stock+? WHERE id=?', n, p.id);
+          };
+          if (r.product_id) {
+            if (r.kind === 'receipt' || r.kind === 'return' || r.kind === 'transfer_in') take();
+            else if (r.kind === 'sale' || r.kind === 'writeoff' || r.kind === 'transfer_out') give();
+            else if (r.kind === 'adjust') {
+              // Inventory: paid=1 means stock went UP → take it back, else give back.
+              if (Number(r.paid) === 1) take(); else give();
+            }
+          }
+          if (r.kind === 'receipt' && Number(r.paid) > 0 && r.shift_id) {
+            const cm = one(
+              `SELECT id FROM cash_moves WHERE user_id=? AND shift_id=? AND kind='out' AND amount=? AND note='Purchase' ORDER BY id DESC LIMIT 1`,
+              r.user_id, r.shift_id, r.paid
+            );
+            if (cm) run('DELETE FROM cash_moves WHERE id=?', cm.id);
+          }
+          if (r.doc_no && (r.kind === 'sale' || r.kind === 'expense')) {
+            run('DELETE FROM journal_entries WHERE user_id=? AND ref=?', r.user_id, r.doc_no);
+          }
+          run('DELETE FROM movements WHERE id=?', r.id);
+        }
+        return rows.length;
+      });
+      logAudit(S, u, 'delete', `${m.kind} ${m.doc_no || '#' + m.id} · ${removed}`);
+      extra = {ok: true, deleted: removed, kind: m.kind};
+    } else if (url.pathname === '/api/payment/delete') {
+      const pmt = one('SELECT * FROM payments WHERE id=? AND user_id=?', Number(b.id), S);
+      if (!pmt) throw Error(te(L, 'not_found'));
+      run('DELETE FROM payments WHERE id=?', pmt.id);
+      logAudit(S, u, 'delete', `payment #${pmt.id} · ${(pmt.amount / 100).toFixed(2)}`);
+      extra = {ok: true};
     } else if (url.pathname === '/api/remote-url') {
       let remote = String(b.url || b.remote_url || '').trim().replace(/\/$/, '');
       if (remote && !/^https?:\/\/[^\s]+$/i.test(remote)) throw Error(te(L, 'bad_url'));
@@ -2571,6 +2993,7 @@ const server = http.createServer(async (req, res) => {
     } else if (url.pathname === '/api/shops') {
       const name = String(b.name || '').trim();
       if (!name) throw Error(te(L, 'need_shop'));
+      const shopType = b.type === 'warehouse' ? 'warehouse' : 'shop';
       const base = one('SELECT * FROM users WHERE id=?', owner) || u;
       const email = `branch-${owner}-${Date.now()}@savdo.local`;
       const r = run(
@@ -2594,6 +3017,7 @@ const server = http.createServer(async (req, res) => {
         Number(base.printer_enabled) || 0,
         Number(base.printer_width) || 32
       );
+      run('UPDATE users SET shop_type=? WHERE id=?', shopType, Number(r.lastInsertRowid));
       extra = {ok: true, id: Number(r.lastInsertRowid), shops: listShops(owner)};
     } else if (url.pathname === '/api/shops/switch') {
       const id = Number(b.id);
@@ -2809,7 +3233,7 @@ const server = http.createServer(async (req, res) => {
       const role = b.role === 'admin' ? 'admin' : 'cashier';
       const shop = one('SELECT * FROM users WHERE id=?', S) || u;
       const pinHash = hash(pin);
-      const permsJson = normalizePermsInput(role, b.permissions);
+      const permsJson = normalizePermsInput(role, b.permissions, {owner: false});
       run(
         'INSERT INTO users(email,password,name,currency,zone,low_stock,role,owner_id,pin,active_shop_id,permissions) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
         loginKey,
@@ -2839,7 +3263,11 @@ const server = http.createServer(async (req, res) => {
       if (st.id === owner) {
         // owner stays admin
       } else if (role !== 'admin' && role !== 'cashier') throw Error(te(L, 'bad_action'));
-      const permsJson = normalizePermsInput(st.id === owner ? 'admin' : role, b.permissions);
+      const permsJson = normalizePermsInput(
+        st.id === owner ? 'admin' : role,
+        b.permissions,
+        {owner: st.id === owner}
+      );
       let pinSql = '';
       const pinArgs = [];
       const pin = String(b.pin || '').trim();
@@ -2866,6 +3294,16 @@ const server = http.createServer(async (req, res) => {
       requireDirector(u, L);
       const n = shopMemberCount(owner);
       if (n > 1) throw Error(te(L, 'account_has_members'));
+      // Last full snapshot before intentional wipe of empty shop
+      try { fortifyNow(); } catch {}
+      try {
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        copyFileSync(dbPath, path.join(dataDir, `savdo-before-account-delete-${stamp}.sqlite`));
+        if (boxDir) {
+          mkdirSync(boxDir, {recursive: true});
+          copyFileSync(dbPath, path.join(boxDir, `savdo-before-account-delete-${stamp}.sqlite`));
+        }
+      } catch {}
       deleteShopAccount(owner);
       res.setHeader(
         'Set-Cookie',
@@ -2972,10 +3410,17 @@ const server = http.createServer(async (req, res) => {
       const payments = Array.isArray(data.payments) ? data.payments : [];
       if (products.length > 20000 || movements.length > 200000) throw Error(te(L, 'backup_big'));
 
-      // Safety copy of current DB file
+      // Safety copies BEFORE any wipe (primary + safebox + project)
+      try { fortifyNow(); } catch {}
       db.exec('PRAGMA wal_checkpoint(FULL)');
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-      copyFileSync(dbPath, path.join(dataDir, `savdo-before-restore-${stamp}.sqlite`));
+      const beforeName = `savdo-before-restore-${stamp}.sqlite`;
+      for (const dir of allBackupDirs(dataDir, legacyDataDir)) {
+        try {
+          mkdirSync(dir, {recursive: true});
+          copyFileSync(dbPath, path.join(dir, beforeName));
+        } catch {}
+      }
 
       tx(() => {
         run('DELETE FROM payments WHERE user_id=?', S);
@@ -3195,6 +3640,23 @@ const server = http.createServer(async (req, res) => {
 });
 
 const PORT = Number(process.env.PORT) || 4173;
+function flushDbGuards(reason) {
+  try { fortifyNow(); } catch {}
+  persistCloudBackup(reason).catch(() => {});
+}
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  try {
+    process.on(sig, () => {
+      console.log('Saving DB before exit (' + sig + ')…');
+      flushDbGuards('exit:' + sig);
+      setTimeout(() => process.exit(0), 800);
+    });
+  } catch {}
+}
+process.on('beforeExit', () => {
+  try { fortifyNow(); } catch {}
+});
+
 server.listen(PORT, '0.0.0.0', async () => {
   console.log('Savdo hub готов. PORT=' + PORT);
   console.log('Data dir: ' + dataDir);
@@ -3202,11 +3664,23 @@ server.listen(PORT, '0.0.0.0', async () => {
   const remote = readRemoteUrl();
   if (remote) console.log('  Remote: ' + remote);
   await bootCloudRestore();
-  // Keep cloud copy fresh while the free instance is awake.
+  // Local fortify every 15s; cloud every 45s while awake.
+  setInterval(() => {
+    try { fortifyNow(); } catch {}
+  }, 15 * 1000);
   setInterval(() => {
     persistCloudBackup('interval').catch(() => {});
-  }, 3 * 60 * 1000);
+  }, 45 * 1000);
   if (accountCount() > 0) scheduleCloudBackup('boot');
+  // Render free sleeps after 15 min without visitors. Ping our own public URL
+  // every 10 min so it stays awake (one service = ~744 h/month < 750 free h).
+  const selfUrl = String(process.env.RENDER_EXTERNAL_URL || process.env.SAVDO_SELF_URL || '').trim().replace(/\/$/, '');
+  if (selfUrl) {
+    setInterval(() => {
+      fetch(selfUrl + '/api/health').catch(() => {});
+    }, 10 * 60 * 1000);
+    console.log('Keep-awake ping:', selfUrl);
+  }
   console.log('Домен/интернет: откройте https://ваш-домен → /download');
   console.log('Не закрывайте это окно (локально) / используйте systemd на VPS.');
 });

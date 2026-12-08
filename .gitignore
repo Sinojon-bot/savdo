@@ -1,9 +1,18 @@
 data/
 node_modules/
 mobile/node_modules/
-mobile/android/
 mobile/ios/
 mobile/www/
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/local.properties
+mobile/android/keystore.properties
+mobile/keystore/
+mobile/release/
+*.jks
+*.keystore
+keystore.properties
 .DS_Store
 *.log
 .env
@@ -14,3 +23,7 @@ Savdo-download.zip
 *.sqlite-wal
 remote-url.txt
 tools/cloudflared.exe
+
+_nusxa-*/
+
+Claude outputs/

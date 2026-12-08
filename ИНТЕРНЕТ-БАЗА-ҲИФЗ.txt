@@ -1,0 +1,61 @@
+SAVDO ДАР ИНТЕРНЕТ — БАЗА ҲЕҶ ГОҲ ГУМ НАШАВАД (РОЙГОН)
+=======================================================
+
+ЧАРО БАЗА ДАР RENDER ХОЛӢ БУД
+-----------------------------
+Render-и ройгон ҳангоми хоб/redeploy базаро тоза мекунад ва онро аз
+GitHub бармегардонад. Нусхаи охир 9 ноябр сабт шуда, баъд қатъ шуд.
+Эҳтимол токени GitHub (SAVDO_BACKUP_TOKEN) мӯҳлаташ гузашт → база
+барнагашт → холӣ.
+
+МУШКИЛИ АМНИЯТ
+--------------
+Нусхаи база дар репозиторийи ОШКОРО (public) Sinojon-bot/savdo аст —
+ҳар кас метавонад онро скачать кунад. Бояд ба репозиторийи ПИНҲОНӢ гузарад.
+
+ЧӢ ДАР КОД ИСЛОҲ ШУД
+--------------------
+• Агар токен кӯҳна шавад — сервер нусхаро аз репозиторийи кӯҳна мехонад.
+• SAFE MODE: агар нусха бошад, вале барнагардад — сервер ҳеҷ чизро
+  болои нусхаи хуб навишта намекунад ва ҳар 2 дақиқа боз кӯшиш мекунад.
+• /api/health ҳоло нишон медиҳад: охирин нусха кай, хато чист.
+• Нусха танҳо вақте мебарояд, ки чизе тағйир ёфт.
+• Сервер худашро ҳар 10 дақиқа «бедор» мекунад — Render хоб намеравад.
+
+ҚАДАМҲО (БО ҲАМИН ТАРТИБ)
+-------------------------
+1) github.com → New repository
+   Ном: savdo-baza   •  PRIVATE  •  Create
+
+2) Токени нав:
+   github.com → Settings → Developer settings →
+   Personal access tokens → Fine-grained tokens → Generate new token
+   - Expiration: No expiration (агар набошад — 1 сол, ба тақвим нависед)
+   - Repository access: Only select → savdo-baza
+   - Permissions → Contents: Read and write
+   - Generate → токенро нусха кунед (дигар нишон дода намешавад)
+
+3) render.com → хизмати savdo → Environment:
+   SAVDO_BACKUP_TOKEN        = токени нав
+   SAVDO_BACKUP_REPO         = Sinojon-bot/savdo-baza
+   SAVDO_BACKUP_LEGACY_REPO  = Sinojon-bot/savdo
+   Save
+
+4) Коди навро ба GitHub фиристед (GitHub Desktop → Commit → Push).
+   Render худаш нав мешавад (2–5 дақиқа).
+
+5) Санҷед: https://savdo-1.onrender.com/api/health
+   Бояд бошад:  "accounts": 3 (ё зиёд)
+                "safe_mode": null
+                "last_backup_error": null
+   Баъди ягон тағйир дар барнома → "last_backup_at" пур мешавад.
+
+6) ТАНҲО БАЪДИ ҚАДАМИ 5:
+   github.com/Sinojon-bot/savdo → Releases → «savdo-data» → Delete
+   (ва Tags → savdo-data → Delete). Ҳоло база дигар ошкоро нест.
+
+АГАР ДАР ОЯНДА МУШКИЛ ШАВАД
+--------------------------
+/api/health-ро кушоед:
+  "safe_mode" пур   → база барнагашт, вале ҳифз аст. Токенро санҷед.
+  "last_backup_error" бо 401 → токен кӯҳна шуд → токени нав (қадами 2–3).

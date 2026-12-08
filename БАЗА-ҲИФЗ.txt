@@ -1,0 +1,32 @@
+БАЗАИ SAVDO — ҲИФЗИ ULTRA
+=========================
+
+База дар то 5 ҷой худкор нусха мешавад:
+
+1) Асосӣ:
+   %LOCALAPPDATA%\Savdo\data\savdo.sqlite
+
+2) Documents (сейф):
+   %USERPROFILE%\Documents\Savdo-Backup\
+
+3) Мизи корӣ:
+   Desktop\Savdo-DB\
+
+4) OneDrive (агар бошад):
+   OneDrive\Savdo-Backup\
+
+5) Папкаи проект:
+   Savdo\data\
+
+Ҳар фурӯш ≈ 0.2 с → нусха
+Ҳар 15 с → fortify
+Ҳар 45 с → cloud (агар token)
+Пеш аз пӯшидани сервер → нусха
+integrity_check ҳангоми оғоз
+Restore базаи пурраро тоза намекунад
+
+Агар база холӣ дидед:
+  → RESTORE-BAZA.bat-ро кушоед (як клик)
+  → ё START.bat (худкор бармегардонад)
+
+Render: SAVDO_BACKUP_TOKEN ҳатмӣ (5 насл дар GitHub)
