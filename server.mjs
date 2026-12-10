@@ -1,5 +1,6 @@
 import http from 'node:http';
 import {DatabaseSync} from 'node:sqlite';
+import {createRequire} from 'node:module';
 import {randomBytes, scryptSync, timingSafeEqual} from 'node:crypto';
 import {readFileSync, writeFileSync, mkdirSync, copyFileSync, existsSync, readdirSync, unlinkSync} from 'node:fs';
 import {networkInterfaces} from 'node:os';
@@ -65,7 +66,66 @@ for (const name of ['savdo-full-backup.json', 'remote-url.txt']) {
     }
   }
 }
-const db = new DatabaseSync(dbPath);
+// ── Database ─────────────────────────────────────────────────────────
+// Default: local SQLite file (PC / VPS).
+// Cloud (Render): set SAVDO_TURSO_URL + SAVDO_TURSO_TOKEN → libSQL embedded
+// replica. Every write goes to the Turso cloud database at once, so a
+// restart/redeploy never loses data. GitHub JSON backup keeps running too.
+const TURSO_URL = String(process.env.SAVDO_TURSO_URL || '').trim();
+const TURSO_TOKEN = String(process.env.SAVDO_TURSO_TOKEN || '').trim();
+let dbKind = 'sqlite';
+function openDatabase() {
+  const wantLibsql = (TURSO_URL && TURSO_TOKEN) || process.env.SAVDO_LIBSQL_LOCAL === '1';
+  if (!wantLibsql) return new DatabaseSync(dbPath);
+  let Database;
+  try {
+    Database = createRequire(import.meta.url)('libsql');
+  } catch (e) {
+    console.error('!!! Turso is configured but the "libsql" package is missing. Run: npm install');
+    process.exit(1);
+  }
+  const file = path.join(dataDir, TURSO_URL ? 'savdo-turso.db' : 'savdo-libsql.db');
+  if (!TURSO_URL) { dbKind = 'libsql-local'; return new Database(file); }
+  // Never fall back to an empty local DB when the cloud is configured —
+  // that would split the data. Retry, then exit so Render restarts us.
+  let lastErr;
+  for (let i = 0; i < 5; i++) {
+    try {
+      const d = new Database(file, {syncUrl: TURSO_URL, authToken: TURSO_TOKEN, readYourWrites: true});
+      d.sync();
+      dbKind = 'turso';
+      return d;
+    } catch (e) {
+      lastErr = e;
+      console.warn('Turso connect failed (' + (i + 1) + '/5):', e.message || e);
+      const until = Date.now() + 2000 * (i + 1);
+      while (Date.now() < until) { /* wait */ }
+    }
+  }
+  console.error('!!! Turso unreachable, exiting so the host restarts:', lastErr?.message || lastErr);
+  process.exit(1);
+}
+const rawDb = openDatabase();
+const isLibsql = dbKind !== 'sqlite';
+// Same API for both engines; libSQL ignores/rejects some PRAGMAs and adds
+// a `_metadata` field to rows — hide both differences here.
+const db = {
+  exec(sql) {
+    if (isLibsql) {
+      sql = String(sql).replace(/PRAGMA\s+(journal_mode|synchronous|temp_store|busy_timeout|wal_checkpoint)[^;]*;?/gi, '');
+      if (!sql.trim()) return;
+    }
+    return rawDb.exec(sql);
+  },
+  prepare(sql) { return rawDb.prepare(sql); }
+};
+function cleanRow(r) {
+  if (r && isLibsql && typeof r === 'object' && '_metadata' in r) {
+    const {_metadata, ...rest} = r;
+    return rest;
+  }
+  return r;
+}
 try {
   db.exec('PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA busy_timeout=8000;');
 } catch {}
@@ -134,7 +194,9 @@ CREATE TABLE IF NOT EXISTS sync_ops(
 CREATE INDEX IF NOT EXISTS idx_products_user ON products(user_id);
 CREATE INDEX IF NOT EXISTS idx_customers_user ON customers(user_id);
 CREATE INDEX IF NOT EXISTS idx_movements_user_date ON movements(user_id, date);
-CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, customer_id);`);
+CREATE INDEX IF NOT EXISTS idx_payments_user ON payments(user_id, customer_id);
+CREATE INDEX IF NOT EXISTS idx_movements_cust ON movements(user_id, customer_id, kind);
+CREATE INDEX IF NOT EXISTS idx_movements_prod ON movements(user_id, product_id);`);
 
 for (const sql of [
   'ALTER TABLE products ADD COLUMN active INTEGER NOT NULL DEFAULT 1',
@@ -264,7 +326,11 @@ for (const sql of [
     created_at INTEGER NOT NULL
   )`,
   'CREATE INDEX IF NOT EXISTS idx_shifts_user ON shifts(user_id, status)',
-  'CREATE INDEX IF NOT EXISTS idx_cash_moves_shift ON cash_moves(shift_id)'
+  'CREATE INDEX IF NOT EXISTS idx_cash_moves_shift ON cash_moves(shift_id)',
+  'CREATE INDEX IF NOT EXISTS idx_movements_supp ON movements(user_id, supplier_id, kind)',
+  'CREATE INDEX IF NOT EXISTS idx_movements_batch ON movements(user_id, batch)',
+  'CREATE INDEX IF NOT EXISTS idx_movements_doc ON movements(user_id, doc_no)',
+  'CREATE INDEX IF NOT EXISTS idx_supplier_pay ON supplier_payments(user_id, supplier_id)'
 ]) {
   try { db.exec(sql); } catch {}
 }
@@ -301,8 +367,11 @@ try {
 } catch {}
 
 const run = (q, ...a) => db.prepare(q).run(...a);
-const all = (q, ...a) => db.prepare(q).all(...a);
-const one = (q, ...a) => db.prepare(q).get(...a);
+const all = (q, ...a) => {
+  const rows = db.prepare(q).all(...a);
+  return isLibsql ? rows.map(cleanRow) : rows;
+};
+const one = (q, ...a) => cleanRow(db.prepare(q).get(...a));
 
 function accountCount() {
   return Number(one(`SELECT COUNT(*) AS c FROM users WHERE IFNULL(role,'')!='branch'`)?.c || 0);
@@ -503,6 +572,40 @@ async function bootCloudRestore() {
 function hash(p, salt = randomBytes(16).toString('hex')) {
   return salt + ':' + scryptSync(p, salt, 64).toString('hex');
 }
+// ── Brute-force guard for PIN / app code ──────────────────────────────
+// 5 wrong tries → locked 1 min; every further miss doubles (max 30 min).
+const pinFails = new Map();
+function isLocalReq(req) {
+  if (req.headers['x-forwarded-for']) return false;
+  const a = String(req.socket?.remoteAddress || '');
+  return a === '127.0.0.1' || a === '::1' || a === '::ffff:127.0.0.1';
+}
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || '').split(',')[0].trim()
+    || req.socket?.remoteAddress || '?';
+}
+function pinGuardCheck(key, L) {
+  const r = pinFails.get(key);
+  if (r && r.until > Date.now()) {
+    const e = Error(te(L, 'pin_locked', {m: Math.max(1, Math.ceil((r.until - Date.now()) / 60000))}));
+    e.status = 429;
+    throw e;
+  }
+}
+function pinGuardFail(key) {
+  // One account: 5 tries. One IP (a whole shop shares it): 20 tries.
+  const limit = key.startsWith('ip:') ? 20 : 5;
+  const r = pinFails.get(key) || {n: 0, until: 0};
+  r.n += 1;
+  if (r.n >= limit) r.until = Date.now() + Math.min(30, 2 ** (r.n - limit)) * 60000;
+  pinFails.set(key, r);
+  if (pinFails.size > 5000) {
+    const now = Date.now();
+    for (const [k, v] of pinFails) if (v.until < now - 3600000) pinFails.delete(k);
+  }
+}
+function pinGuardOk(key) { pinFails.delete(key); }
+
 function verify(p, h) {
   const [s, v] = h.split(':');
   return timingSafeEqual(Buffer.from(v, 'hex'), scryptSync(p, s, 64));
@@ -792,6 +895,22 @@ function normalizePermsInput(role, perms, {owner = false} = {}) {
     .filter(p => ALL_PERMS.includes(p) && !blocked.has(p));
   if (!list.length) list = DEFAULT_CASHIER_PERMS.slice();
   return JSON.stringify([...new Set(list)]);
+}
+const STATE_DAYS = Math.max(30, Number(process.env.SAVDO_STATE_DAYS) || 120);
+function listMovements(userId, since = '0000-00-00') {
+  return all(
+    `SELECT m.*,
+            COALESCE(p.name, m.note) AS name,
+            c.name AS customer_name,
+            s.name AS supplier_name
+     FROM movements m
+     LEFT JOIN products p ON p.id=m.product_id
+     LEFT JOIN customers c ON c.id=m.customer_id
+     LEFT JOIN suppliers s ON s.id=m.supplier_id
+     WHERE m.user_id=? AND m.date>=?
+     ORDER BY m.date DESC, m.id DESC`,
+    userId, since
+  );
 }
 function postJournal(shopUserId, date, debit, credit, amount, ref = '', note = '') {
   const n = Math.round(Number(amount) || 0);
@@ -1265,13 +1384,17 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         accounts: accountCount(),
         stats: dbLiveStats(),
-        data_dir: dataDir,
-        safebox: boxDir || null,
-        desktop: deskDir || null,
-        onedrive: odDir || null,
-        project_data: legacyDataDir,
-        copies: gs.copies,
+        // Local folder paths only for this computer (START.bat), never on the internet.
+        ...(isLocalReq(req) ? {
+          data_dir: dataDir,
+          safebox: boxDir || null,
+          desktop: deskDir || null,
+          onedrive: odDir || null,
+          project_data: legacyDataDir
+        } : {}),
+        copies: Array.isArray(gs.copies) ? gs.copies.length : gs.copies,
         ephemeral: isEphemeralHost(),
+        db: dbKind,
         backup: bs.configured ? 'on' : 'off',
         backup_repo: bs.repo,
         backup_legacy_repo: bs.legacy_repo,
@@ -1364,14 +1487,19 @@ const server = http.createServer(async (req, res) => {
       }
 
       // login / login/pin — same: phone + app PIN (any phone format)
+      const ipKey = 'ip:' + clientIp(req);
+      try { pinGuardCheck(ipKey, L); } catch (e) { return reply(429, {error: e.message}); }
       const user = findUserByLoginKeys(loginKeys);
-      if (!user) return reply(401, {error: te(L, 'phone_not_found')});
+      if (!user) { pinGuardFail(ipKey); return reply(401, {error: te(L, 'phone_not_found')}); }
+      const loginGuard = 'login:' + user.id;
+      try { pinGuardCheck(loginGuard, L); } catch (e) { return reply(429, {error: e.message}); }
       let ok = false;
       try {
         if (user.pin) ok = verify(pin, user.pin);
         if (!ok && user.password) ok = verify(pin, user.password);
       } catch { ok = false; }
-      if (!ok) return reply(401, {error: te(L, 'bad_pin')});
+      if (!ok) { pinGuardFail(loginGuard); pinGuardFail(ipKey); return reply(401, {error: te(L, 'bad_pin')}); }
+      pinGuardOk(loginGuard);
       const tok = session(res, user.id, req);
       return reply(200, {ok: true, token: tok});
     }
@@ -1438,7 +1566,19 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
+    if (url.pathname === '/api/movements' && req.method === 'GET') {
+      const from = /^\d{4}-\d{2}-\d{2}$/.test(url.searchParams.get('from') || '') ? url.searchParams.get('from') : '0000-00-00';
+      return reply(200, {ok: true, from, movements: listMovements(S, from)});
+    }
+
     if (url.pathname === '/api/state' && req.method === 'GET') {
+      const movesSince = url.searchParams.get('all') === '1'
+        ? '0000-00-00'
+        : (() => {
+            const d = new Date(today(one('SELECT zone FROM users WHERE id=?', S) || u) + 'T12:00:00Z');
+            d.setUTCDate(d.getUTCDate() - STATE_DAYS);
+            return d.toISOString().slice(0, 10);
+          })();
       const customers = all(
         'SELECT * FROM customers WHERE user_id=? AND active=1 ORDER BY name COLLATE NOCASE',
         S
@@ -1625,19 +1765,10 @@ const server = http.createServer(async (req, res) => {
         },
         supplier_debt_total: all('SELECT id FROM suppliers WHERE user_id=? AND active=1', S)
           .reduce((a, x) => a + supplierDebt(S, x.id), 0),
-        movements: all(
-          `SELECT m.*,
-                  COALESCE(p.name, m.note) AS name,
-                  c.name AS customer_name,
-                  s.name AS supplier_name
-           FROM movements m
-           LEFT JOIN products p ON p.id=m.product_id
-           LEFT JOIN customers c ON c.id=m.customer_id
-           LEFT JOIN suppliers s ON s.id=m.supplier_id
-           WHERE m.user_id=?
-           ORDER BY m.date DESC, m.id DESC`,
-          S
-        )
+        // Phones get the recent window only (fast, small offline cache);
+        // older history is loaded on demand via /api/movements.
+        movements_since: movesSince,
+        movements: listMovements(S, movesSince)
       });
     }
 
@@ -2075,11 +2206,14 @@ const server = http.createServer(async (req, res) => {
         `SELECT pin FROM users WHERE (id=? OR owner_id=?) AND IFNULL(pin,'')!='' AND IFNULL(role,'')!='branch'`,
         owner, owner
       );
+      const unlockGuard = 'unlock:' + u.id;
+      pinGuardCheck(unlockGuard, L);
       let ok = false;
       for (const c of candidates) {
         try { if (verify(pin, c.pin)) { ok = true; break; } } catch {}
       }
-      if (!ok) throw Error(te(L, 'bad_pin'));
+      if (!ok) { pinGuardFail(unlockGuard); throw Error(te(L, 'bad_pin')); }
+      pinGuardOk(unlockGuard);
       extra = {ok: true};
     } else if (url.pathname === '/api/shift/open') {
       if (openShift(S)) throw Error(te(L, 'shift_open_exists'));
@@ -2096,9 +2230,12 @@ const server = http.createServer(async (req, res) => {
       if (cashier.id !== u.id) {
         const pin = String(b.pin || '').trim();
         if (!cashier.pin) throw Error(te(L, 'pin_not_set'));
+        const shiftGuard = 'shift:' + cashier.id;
+        pinGuardCheck(shiftGuard, L);
         let pinOk = false;
         try { pinOk = /^\d{4,8}$/.test(pin) && verify(pin, cashier.pin); } catch { pinOk = false; }
-        if (!pinOk) throw Error(te(L, 'bad_pin'));
+        if (!pinOk) { pinGuardFail(shiftGuard); throw Error(te(L, 'bad_pin')); }
+        pinGuardOk(shiftGuard);
       } else if (!cashier.pin) {
         throw Error(te(L, 'pin_not_set'));
       }
@@ -2397,9 +2534,12 @@ const server = http.createServer(async (req, res) => {
       const shop = one('SELECT * FROM users WHERE id=?', S) || u;
       if (shop.void_pin) {
         const pin = String(b.pin || '');
+        const voidGuard = 'void:' + S;
+        pinGuardCheck(voidGuard, L);
         let ok = false;
         try { ok = verify(pin, shop.void_pin); } catch { ok = false; }
-        if (!ok) throw Error(te(L, 'bad_void_pin'));
+        if (!ok) { pinGuardFail(voidGuard); throw Error(te(L, 'bad_void_pin')); }
+        pinGuardOk(voidGuard);
       }
       const last = one(
         `SELECT batch FROM movements

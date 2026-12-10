@@ -622,6 +622,7 @@ async function load(){
   try{
     state=await api('state');
     if(state&&!state._offline)delete state._offline;
+    if(historyFrom&&state&&!state._offline)await ensureHistory(historyFrom);
     try{hubInfo=await api('sync/info')}catch{hubInfo=null}
     if(state&&!state._offline&&!(await hubAlive())){
       state._offline=true;
@@ -1050,6 +1051,34 @@ function compressImage(file){
 }
 window.addEventListener('hashchange',()=>{const k=location.hash.slice(1)||'kassa';if(k!==view&&state)go(k)});
 
+// Old history (older than the server's recent window) is loaded only when needed.
+let historyFrom=null;
+async function ensureHistory(from){
+  if(!state||!state.movements_since||!from||from>=state.movements_since)return false;
+  if(state._offline)return false;
+  try{
+    const r=await api('movements?from='+encodeURIComponent(from));
+    if(r&&Array.isArray(r.movements)){
+      state.movements=r.movements;
+      state.movements_since=r.from;
+      historyFrom=historyFrom&&historyFrom<r.from?historyFrom:r.from;
+      return true;
+    }
+  }catch(e){toast(e.message)}
+  return false;
+}
+function periodStart(p){
+  const d=state.today;
+  if(p==='week'){const x=new Date(d+'T12:00:00Z');x.setUTCDate(x.getUTCDate()-6);return x.toISOString().slice(0,10)}
+  if(p==='month')return d.slice(0,7)+'-01';
+  if(p==='all')return '0000-00-00';
+  return d;
+}
+function setPeriod(v){
+  period=v;render();
+  ensureHistory(periodStart(v)).then(ch=>{if(ch)render()});
+}
+window.setPeriod=setPeriod;
 function filtered(){
   const d=state.today;let start=d;
   if(period==='week'){const x=new Date(d+'T12:00:00Z');x.setUTCDate(x.getUTCDate()-6);start=x.toISOString().slice(0,10)}
@@ -1923,7 +1952,7 @@ function analyzePage(s){
 
   return `
   <div class="toolbar" style="padding:0 0 12px">
-    <select onchange="period=this.value;render()">
+    <select onchange="setPeriod(this.value)">
       ${[['today',t('today')],['week',t('week')],['month',t('month')],['all',t('all')]].map(([v,n])=>`<option value="${v}" ${period===v?'selected':''}>${n}</option>`).join('')}
     </select>
     <span style="color:var(--muted);font-size:13px">${t('analyze_hint')}</span>
@@ -1985,7 +2014,7 @@ function reportsPage(s){
 
   return `
   <div class="toolbar" style="padding:0 0 12px">
-    <select onchange="period=this.value;render()">
+    <select onchange="setPeriod(this.value)">
       ${[['today',t('today')],['week',t('week')],['month',t('month')],['all',t('all')]].map(([v,n])=>`<option value="${v}" ${period===v?'selected':''}>${n}</option>`).join('')}
     </select>
     <button class="outline" onclick="exportCSV('report')">Excel</button>
@@ -2870,6 +2899,7 @@ function openRecon(){
     async b=>{
       const cid=Number(b.customer);
       const c=list.find(x=>x.id===cid);
+      await ensureHistory(b.from);
       const moves=(state.movements||[]).filter(m=>m.customer_id===cid&&m.date>=b.from&&m.date<=b.to&&(m.kind==='sale'||m.kind==='return'));
       const pays=(state.payments||[]).filter(p=>p.customer_id===cid&&p.date>=b.from&&p.date<=b.to);
       let bal=0;

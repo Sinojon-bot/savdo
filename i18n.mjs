@@ -1769,6 +1769,7 @@ en: {
 /** Server / shared error codes */
 export const ERR = {
 tg: {
+  pin_locked: "Код бисёр нодуруст ворид шуд. {m} дақиқа интизор шавед.",
   wh_pick_target: "Мағозаеро интихоб кунед, ки мол ба он фиристода шавад.",
   wh_not_enough: "«{name}» — дар анбор фақат {n} дона ҳаст.",
   delete_has_return: "Ин фурӯш бозгашт дорад. Аввал бозгаштро нест кунед.",
@@ -1849,6 +1850,7 @@ tg: {
   hub_fail: 'Фиристодан ба марказ нашуд.',
 },
 ru: {
+  pin_locked: "Слишком много неверных кодов. Подождите {m} мин.",
   wh_pick_target: "Выберите магазин, куда отправить товар.",
   wh_not_enough: "«{name}» — на складе только {n} шт.",
   delete_has_return: "У этой продажи есть возврат. Сначала удалите возврат.",
@@ -1929,6 +1931,7 @@ ru: {
   hub_fail: 'Не удалось отправить в центр.',
 },
 en: {
+  pin_locked: "Too many wrong codes. Wait {m} min.",
   wh_pick_target: "Choose the shop to send goods to.",
   wh_not_enough: "“{name}” — only {n} in the warehouse.",
   delete_has_return: "This sale has a return. Delete the return first.",

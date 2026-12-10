@@ -3,7 +3,7 @@ services:
     name: savdo
     runtime: node
     plan: free
-    buildCommand: "node -v"
+    buildCommand: "npm install --omit=dev"
     startCommand: "node server.mjs"
     envVars:
       - key: NODE_VERSION
