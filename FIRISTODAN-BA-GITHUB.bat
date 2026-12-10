@@ -6,7 +6,7 @@ echo  Savdo -^> GitHub (Render худкор нав мешавад)
 echo  ==========================================
 where git >nul 2>nul || (echo Git ёфт нашуд. & pause & exit /b 1)
 git add -A
-git -c user.name="Sino Nazarov" -c user.email="Sinojon-bot@users.noreply.github.com" commit -m "Savdo: PIN brute-force guard, private health, DB indexes, recent-window state, optional Turso cloud DB" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" -m "Claude-Session: https://claude.ai/code/session_01NHtb8NU4j66S1addBzNYbd"
+git -c user.name="Sino Nazarov" -c user.email="Sinojon-bot@users.noreply.github.com" commit -m "Android 1.1.1: APK with history-on-demand" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>" -m "Claude-Session: https://claude.ai/code/session_01NHtb8NU4j66S1addBzNYbd"
 git push origin HEAD:main
 if errorlevel 1 (
   echo.
